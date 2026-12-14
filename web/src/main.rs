@@ -9,7 +9,7 @@ use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use serde::Deserialize;
 use wasm_bindgen_futures::spawn_local;
-use yummy_core::{Anime, EpisodeNumber, Job, JobId, JobState, JobUpdate, WaitReason};
+use yummy_core::{Anime, EpisodeNumber, Job, JobId, JobState, JobUpdate, Quality, WaitReason};
 
 #[derive(Debug, Clone)]
 struct ProgressInfo {
@@ -471,9 +471,11 @@ fn App() -> impl IntoView {
                                         }
                                     }
                                 >
-                                    <option value="720">"720p"</option>
-                                    <option value="480">"480p"</option>
-                                    <option value="360">"360p"</option>
+                                    {Quality::SUPPORTED.into_iter().map(|option| {
+                                        view! {
+                                            <option value=option.height().to_string()>{option.to_string()}</option>
+                                        }
+                                    }).collect_view()}
                                 </select>
                             </div>
                             <div class="control-group range-group">

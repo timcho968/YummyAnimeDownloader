@@ -74,7 +74,14 @@ impl Quality {
     pub const P360: Self = Self(360);
     pub const P480: Self = Self(480);
     pub const P720: Self = Self(720);
-    pub const P1080: Self = Self(1080);
+
+    /// Kodik only serves these three. The type range stays wider so old
+    /// `jobs.json` files with other heights still deserialize.
+    pub const SUPPORTED: [Self; 3] = [Self::P720, Self::P480, Self::P360];
+
+    pub fn is_supported(self) -> bool {
+        Self::SUPPORTED.contains(&self)
+    }
 
     pub fn new(height: u16) -> Result<Self, InvalidQuality> {
         if (144..=4320).contains(&height) {
@@ -177,6 +184,20 @@ pub struct Bytes(pub u64);
 impl Bytes {
     pub fn get(self) -> u64 {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_kodik_qualities_are_supported() {
+        for quality in Quality::SUPPORTED {
+            assert!(quality.is_supported(), "{quality} must be supported");
+        }
+        assert!(!Quality::new(1080).unwrap().is_supported());
+        assert!(!Quality::new(144).unwrap().is_supported());
     }
 }
 

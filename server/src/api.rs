@@ -159,6 +159,12 @@ async fn create_jobs(
         .map_err(ApiError::catalog)?;
     let quality = Quality::new(request.quality)
         .map_err(|error| ApiError::bad_request("bad_quality", error.to_string()))?;
+    if !quality.is_supported() {
+        return Err(ApiError::bad_request(
+            "bad_quality",
+            "поддерживаются только 360p, 480p и 720p",
+        ));
+    }
 
     let mut episodes = Vec::with_capacity(request.episodes.len());
     for number in request.episodes {

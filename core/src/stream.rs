@@ -73,7 +73,7 @@ mod tests {
         let set = StreamSet::new(vec![stream(360), stream(480), stream(720)]).unwrap();
         assert!(set.get(Quality::P480).is_some());
         assert!(set.get(Quality::P720).is_some());
-        assert!(set.get(Quality::P1080).is_none());
+        assert!(set.get(Quality::new(1440).unwrap()).is_none());
         assert!(set.get(Quality::new(500).unwrap()).is_none());
     }
 }
