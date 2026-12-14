@@ -21,7 +21,6 @@ struct ProgressInfo {
 
 #[derive(Debug, Deserialize)]
 struct CreateResponse {
-    #[allow(dead_code)]
     ids: Vec<JobId>,
 }
 
@@ -51,10 +50,6 @@ fn App() -> impl IntoView {
     spawn_local(async move {
         if let Ok(dir) = fetch_settings().await {
             download_dir.set(dir);
-        }
-        if let Ok(mut list) = fetch_jobs().await {
-            sort_jobs(&mut list);
-            jobs.set(list);
         }
         websocket_loop(jobs, progress).await;
     });
@@ -557,7 +552,7 @@ fn state_text(state: &JobState) -> (String, &'static str) {
             "job-meta",
         ),
         JobState::Ready { selection } => (
-            format!("Ссылки: {}", selection.actual),
+            format!("Ссылки: {}", selection.asked),
             "job-meta",
         ),
         JobState::Downloading => ("Скачивание...".to_owned(), "job-meta"),
@@ -592,20 +587,6 @@ async fn fetch_anime(input: &str) -> Result<Anime, String> {
     }
     response
         .json::<Anime>()
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn fetch_jobs() -> Result<Vec<Job>, String> {
-    let response = Request::get("/api/jobs")
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    if !response.ok() {
-        return Err(http_error(response).await);
-    }
-    response
-        .json::<Vec<Job>>()
         .await
         .map_err(|error| error.to_string())
 }

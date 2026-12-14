@@ -33,10 +33,11 @@ impl StreamSet {
     }
 }
 
+/// The quality the user asked for. Kept as a named struct because it is part of
+/// the persisted `Ready` state shape; fallbacks were removed, so it is exact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {
     pub asked: Quality,
-    pub actual: Quality,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

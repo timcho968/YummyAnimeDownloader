@@ -1,11 +1,10 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
 use yummy_core::{
-    ErrorCode, Job, JobError, JobEvent, JobId, JobSpec, JobState, SafeRelPath, SegmentCursor,
-    Selection, Stage, StreamSet, WaitReason, sanitize_component,
+    ErrorCode, Job, JobError, JobEvent, JobId, JobState, SegmentCursor, Selection, Stage, StreamSet,
+    WaitReason,
 };
 
 use super::Command;
@@ -38,7 +37,7 @@ pub async fn run(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
 async fn resolve(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
     match adapters.resolver.resolve(&job.spec.iframe).await {
         Ok(streams) => {
-            let Some(stream) = streams.get(job.spec.quality) else {
+            let Some(_) = streams.get(job.spec.quality) else {
                 let available = streams
                     .iter()
                     .map(|stream| stream.quality.to_string())
@@ -66,7 +65,6 @@ async fn resolve(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
             };
             let selection = Selection {
                 asked: job.spec.quality,
-                actual: stream.quality,
             };
             if !emit(
                 &tx,
@@ -139,7 +137,7 @@ async fn download(job: Job, streams: StreamSet, adapters: Arc<Adapters>, tx: mps
     };
     let request = DownloadRequest {
         stream,
-        parts_dir: parts_dir(&job.spec.download_dir, job.id),
+        parts_dir: crate::parts::parts_dir(&job.spec.download_dir, job.id),
         resume: job.resume.clone(),
     };
 
@@ -195,8 +193,8 @@ async fn download(job: Job, streams: StreamSet, adapters: Arc<Adapters>, tx: mps
 }
 
 async fn mux(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
-    let output_rel = output_path(&job.spec, job.id);
-    let segments_dir = parts_dir(&job.spec.download_dir, job.id);
+    let output_rel = crate::parts::output_path(&job.spec, job.id);
+    let segments_dir = crate::parts::parts_dir(&job.spec.download_dir, job.id);
     let request = MuxRequest {
         segments_dir: segments_dir.clone(),
         output: job.spec.download_dir.join(output_rel.as_path()),
@@ -306,25 +304,6 @@ fn classify(
     )
 }
 
-pub fn parts_dir(download_dir: &std::path::Path, id: JobId) -> PathBuf {
-    download_dir.join(".parts").join(id.to_string())
-}
-
-pub fn output_path(spec: &JobSpec, id: JobId) -> SafeRelPath {
-    let title = sanitize_component(&spec.anime_title, 120);
-    let dubbing = sanitize_component(&spec.dubbing, 60);
-    let file = format!("EP{:02} {}.mp4", spec.episode.get(), spec.quality);
-    SafeRelPath::parse(&format!("{title}/{dubbing}/{file}")).unwrap_or_else(|_| {
-        // Include the job id: two different anime must never share this file.
-        SafeRelPath::parse(&format!(
-            "job-{id}-EP{:02}-{}.mp4",
-            spec.episode.get(),
-            spec.quality
-        ))
-        .expect("static path")
-    })
-}
-
 struct Sink {
     tx: mpsc::Sender<Command>,
     id: JobId,
@@ -347,6 +326,8 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use url::Url;
+    use std::path::PathBuf;
+
     use yummy_core::{Bytes, JobSpec, JobState, Quality, Stream, StreamSet, WaitReason};
 
     use crate::ports::{

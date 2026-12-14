@@ -3,9 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use yummy_core::{Job, JobId, JobState, SegmentCursor};
+use yummy_core::{Job, JobId, JobState};
 
-use crate::jobs::worker;
+use crate::parts;
 use crate::settings;
 
 const STORE_FILE: &str = "jobs.json";
@@ -24,8 +24,6 @@ struct StoredJob {
     #[serde(flatten)]
     job: Job,
     download_dir: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    resume: Option<SegmentCursor>,
 }
 
 pub(crate) fn store_path() -> PathBuf {
@@ -58,9 +56,11 @@ fn load_from(path: &Path) -> Vec<Job> {
         .map(|stored| {
             let mut job = stored.job;
             job.spec.download_dir = stored.download_dir;
-            job.resume = stored.resume;
+            // The cursor file is the single source of truth for resume state.
+            let parts_dir = parts::parts_dir(&job.spec.download_dir, job.id);
+            job.resume = parts::read_cursor(&parts_dir);
             job.streams = None;
-            job.state = restored_state(&job);
+            job.state = restored_state(&job, &parts_dir);
             job
         })
         .collect();
@@ -87,16 +87,11 @@ fn trim_terminal(mut jobs: Vec<Job>, cap: usize) -> Vec<Job> {
     jobs
 }
 
-fn restored_state(job: &Job) -> JobState {
+fn restored_state(job: &Job, parts_dir: &Path) -> JobState {
     match &job.state {
         JobState::Completed { .. } | JobState::Failed { .. } => job.state.clone(),
         // Muxing only needs the segments: keep it if they are still there.
-        JobState::Muxing
-            if job.resume.is_some()
-                && worker::parts_dir(&job.spec.download_dir, job.id).exists() =>
-        {
-            JobState::Muxing
-        }
+        JobState::Muxing if job.resume.is_some() && parts_dir.exists() => JobState::Muxing,
         _ => JobState::Queued,
     }
 }
@@ -109,7 +104,6 @@ pub(crate) fn save_to<'a>(
         .map(|job| StoredJob {
             job: job.clone(),
             download_dir: job.spec.download_dir.clone(),
-            resume: job.resume.clone(),
         })
         .collect();
     let file = StoreFile {
@@ -137,8 +131,8 @@ pub fn clean_parts(current: &Path, jobs: &[Job]) {
     dirs.insert(current.to_path_buf());
 
     for dir in dirs {
-        let parts = dir.join(".parts");
-        let Ok(entries) = fs::read_dir(&parts) else {
+        let root = parts::parts_root(&dir);
+        let Ok(entries) = fs::read_dir(&root) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -155,6 +149,7 @@ pub fn clean_parts(current: &Path, jobs: &[Job]) {
                 tracing::warn!("could not remove {}: {error}", entry.path().display());
             }
         }
+        parts::remove_empty_root(&dir);
     }
 }
 
@@ -170,7 +165,9 @@ fn keeps_parts(job: &Job) -> bool {
 mod tests {
     use super::*;
     use url::Url;
-    use yummy_core::{Bytes, EpisodeNumber, ErrorCode, JobError, JobSpec, Quality, Stage};
+    use yummy_core::{
+        Bytes, EpisodeNumber, ErrorCode, JobError, JobSpec, Quality, SegmentCursor, Stage,
+    };
 
     fn spec(dir: &Path) -> JobSpec {
         JobSpec {
@@ -191,7 +188,13 @@ mod tests {
         let mut cursor = SegmentCursor::new(4);
         cursor.mark(0);
         cursor.mark(2);
-        job.resume = Some(cursor);
+        let parts_dir = parts::parts_dir(dir.path(), JobId(7));
+        std::fs::create_dir_all(&parts_dir).unwrap();
+        std::fs::write(
+            parts::cursor_path(&parts_dir),
+            serde_json::to_vec(&cursor).unwrap(),
+        )
+        .unwrap();
 
         let path = dir.path().join("jobs.json");
         save_to(&path, std::iter::once(&job)).unwrap();
@@ -215,7 +218,6 @@ mod tests {
         let stored = vec![StoredJob {
             job,
             download_dir: dir.path().to_path_buf(),
-            resume: None,
         }];
         let path = dir.path().join("jobs.json");
         std::fs::write(&path, serde_json::to_string(&stored).unwrap()).unwrap();
@@ -247,15 +249,16 @@ mod tests {
         let mut job = Job::new(JobId(1), spec(dir.path()));
         job.state = JobState::Muxing;
         job.resume = Some(SegmentCursor::new(2));
+        let parts_dir = parts::parts_dir(dir.path(), job.id);
 
         // No parts dir yet: full retry.
-        assert!(matches!(restored_state(&job), JobState::Queued));
+        assert!(matches!(restored_state(&job, &parts_dir), JobState::Queued));
 
-        std::fs::create_dir_all(worker::parts_dir(dir.path(), job.id)).unwrap();
-        assert!(matches!(restored_state(&job), JobState::Muxing));
+        std::fs::create_dir_all(&parts_dir).unwrap();
+        assert!(matches!(restored_state(&job, &parts_dir), JobState::Muxing));
 
         job.resume = None;
-        assert!(matches!(restored_state(&job), JobState::Queued));
+        assert!(matches!(restored_state(&job, &parts_dir), JobState::Queued));
     }
 
     #[test]
@@ -269,13 +272,13 @@ mod tests {
             bytes: Bytes(1),
         };
         for id in [1, 2] {
-            std::fs::create_dir_all(worker::parts_dir(dir.path(), JobId(id))).unwrap();
+            std::fs::create_dir_all(parts::parts_dir(dir.path(), JobId(id))).unwrap();
         }
 
         clean_parts(dir.path(), &[active, done]);
 
-        assert!(worker::parts_dir(dir.path(), JobId(1)).exists());
-        assert!(!worker::parts_dir(dir.path(), JobId(2)).exists());
+        assert!(parts::parts_dir(dir.path(), JobId(1)).exists());
+        assert!(!parts::parts_dir(dir.path(), JobId(2)).exists());
     }
 
     #[test]
@@ -313,13 +316,13 @@ mod tests {
             retryable: false,
         };
         for id in [1, 2] {
-            std::fs::create_dir_all(worker::parts_dir(dir.path(), JobId(id))).unwrap();
+            std::fs::create_dir_all(parts::parts_dir(dir.path(), JobId(id))).unwrap();
         }
 
         clean_parts(dir.path(), &[retryable, permanent]);
 
-        assert!(worker::parts_dir(dir.path(), JobId(1)).exists());
-        assert!(!worker::parts_dir(dir.path(), JobId(2)).exists());
+        assert!(parts::parts_dir(dir.path(), JobId(1)).exists());
+        assert!(!parts::parts_dir(dir.path(), JobId(2)).exists());
     }
 
     #[test]
@@ -327,12 +330,12 @@ mod tests {
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
         let job = Job::new(JobId(1), spec(first.path()));
-        std::fs::create_dir_all(worker::parts_dir(first.path(), JobId(1))).unwrap();
-        std::fs::create_dir_all(worker::parts_dir(second.path(), JobId(9))).unwrap();
+        std::fs::create_dir_all(parts::parts_dir(first.path(), JobId(1))).unwrap();
+        std::fs::create_dir_all(parts::parts_dir(second.path(), JobId(9))).unwrap();
 
         clean_parts(second.path(), &[job]);
 
-        assert!(worker::parts_dir(first.path(), JobId(1)).exists());
-        assert!(!worker::parts_dir(second.path(), JobId(9)).exists());
+        assert!(parts::parts_dir(first.path(), JobId(1)).exists());
+        assert!(!parts::parts_dir(second.path(), JobId(9)).exists());
     }
 }

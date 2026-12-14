@@ -328,7 +328,6 @@ mod tests {
     fn selection() -> Selection {
         Selection {
             asked: Quality::P720,
-            actual: Quality::P480,
         }
     }
 

@@ -8,7 +8,7 @@ fn quality() -> impl Strategy<Value = Quality> {
 }
 
 fn selection() -> impl Strategy<Value = Selection> {
-    (quality(), quality()).prop_map(|(asked, actual)| Selection { asked, actual })
+    quality().prop_map(|asked| Selection { asked })
 }
 
 fn stage() -> impl Strategy<Value = Stage> {

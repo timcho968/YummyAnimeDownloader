@@ -1,6 +1,7 @@
 mod adapters;
 mod api;
 mod jobs;
+mod parts;
 mod ports;
 mod settings;
 mod store;

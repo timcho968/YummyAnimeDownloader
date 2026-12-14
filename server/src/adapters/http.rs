@@ -9,9 +9,9 @@ use reqwest::Client;
 use url::Url;
 use yummy_core::{SegmentCursor, Stream};
 
+use crate::parts;
 use crate::ports::{
-    DownloadError, DownloadFailure, DownloadRequest, DownloaderPort,
-    ProgressEvent, ProgressSink,
+    DownloadError, DownloadFailure, DownloadRequest, DownloaderPort, ProgressEvent, ProgressSink,
 };
 
 pub struct HttpDownloader {
@@ -94,7 +94,7 @@ impl DownloaderPort for HttpDownloader {
         };
 
         let total = segments.len() as u32;
-        let saved = read_cursor(&request.parts_dir).await;
+        let saved = parts::read_cursor(&request.parts_dir);
         // The on-disk cursor is newer than the manager's copy: it is written
         // after every finished segment, so a restart can resume from it.
         let mut cursor = match (saved, request.resume) {
@@ -138,7 +138,7 @@ impl DownloaderPort for HttpDownloader {
             let client = self.client.clone();
             let headers = headers.clone();
             let url = segments[index as usize].clone();
-            let path = request.parts_dir.join(format!("seg-{index:05}.ts"));
+            let path = parts::segment_path(&request.parts_dir, index);
             async move {
                 let result = download_segment(&client, &url, &headers, &path).await;
                 (index, result)
@@ -258,24 +258,15 @@ fn io_error(error: std::io::Error) -> DownloadError {
     }
 }
 
-const CURSOR_FILE: &str = "cursor.json";
-
-async fn read_cursor(dir: &Path) -> Option<SegmentCursor> {
-    let text = tokio::fs::read_to_string(dir.join(CURSOR_FILE))
-        .await
-        .ok()?;
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
-}
-
 async fn write_cursor(dir: &Path, cursor: &SegmentCursor) {
     let Ok(json) = serde_json::to_vec(cursor) else {
         return;
     };
-    let temp = dir.join("cursor.json.tmp");
+    let temp = parts::cursor_temp(dir);
     if tokio::fs::write(&temp, json).await.is_err() {
         return;
     }
-    let _ = tokio::fs::rename(&temp, dir.join(CURSOR_FILE)).await;
+    let _ = tokio::fs::rename(&temp, parts::cursor_path(dir)).await;
 }
 
 /// Sizes of already written segments, keyed by index.
@@ -286,12 +277,7 @@ async fn segment_sizes(dir: &Path) -> HashMap<u32, u64> {
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name();
-        let Some(index) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix("seg-"))
-            .and_then(|name| name.strip_suffix(".ts"))
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
+        let Some(index) = name.to_str().and_then(parts::segment_index) else {
             continue;
         };
         if let Ok(metadata) = entry.metadata().await {

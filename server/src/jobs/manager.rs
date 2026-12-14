@@ -13,6 +13,7 @@ use yummy_core::{
 
 use super::worker;
 use super::{Command, SnapshotData};
+use crate::parts;
 use crate::ports::Adapters;
 use crate::store;
 
@@ -322,8 +323,12 @@ impl Manager {
                 if resume.is_some() {
                     job.resume = resume;
                 }
-                let completed_parts = matches!(&job.state, JobState::Completed { .. })
-                    .then(|| worker::parts_dir(&job.spec.download_dir, id));
+                let completed_parts = matches!(&job.state, JobState::Completed { .. }).then(|| {
+                    (
+                        parts::parts_dir(&job.spec.download_dir, id),
+                        job.spec.download_dir.clone(),
+                    )
+                });
                 let wait_reason = match &job.state {
                     JobState::Waiting { reason, .. } => Some(*reason),
                     _ => None,
@@ -334,11 +339,16 @@ impl Manager {
                     self.schedule(id, reason);
                 }
                 self.persist();
-                if let Some(parts) = completed_parts {
+                if let Some((parts_dir, download_dir)) = completed_parts {
                     // Completed is persisted already; a crash during cleanup is
                     // handled by the startup cleaner.
                     tokio::spawn(async move {
-                        let _ = tokio::fs::remove_dir_all(parts).await;
+                        if let Err(error) = tokio::fs::remove_dir_all(&parts_dir).await {
+                            // Windows can report "not empty" for a moment when an
+                            // antivirus still holds a deleted segment handle.
+                            tracing::warn!("could not remove {}: {error}", parts_dir.display());
+                        }
+                        parts::remove_empty_root(&download_dir);
                     });
                 }
             }
@@ -372,7 +382,7 @@ impl Manager {
             &job.state,
             JobState::Failed { error, .. } if error.stage == Stage::Mux
         ) && job.resume.is_some()
-            && worker::parts_dir(&job.spec.download_dir, id).exists();
+            && parts::parts_dir(&job.spec.download_dir, id).exists();
         job.state = if retry_mux {
             JobState::Muxing
         } else {
@@ -678,7 +688,7 @@ mod tests {
     async fn manual_retry_of_mux_failure_goes_to_muxing() {
         let mut manager = manager();
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(worker::parts_dir(dir.path(), JobId(1))).unwrap();
+        std::fs::create_dir_all(parts::parts_dir(dir.path(), JobId(1))).unwrap();
 
         let mut job = Job::new(JobId(1), spec());
         job.spec.download_dir = dir.path().to_path_buf();
@@ -713,8 +723,8 @@ mod tests {
     async fn completing_a_job_removes_its_parts() {
         let mut manager = manager();
         let dir = tempfile::tempdir().unwrap();
-        let parts = worker::parts_dir(dir.path(), JobId(1));
-        std::fs::create_dir_all(&parts).unwrap();
+        let parts_dir = parts::parts_dir(dir.path(), JobId(1));
+        std::fs::create_dir_all(&parts_dir).unwrap();
 
         let mut job = Job::new(JobId(1), spec());
         job.spec.download_dir = dir.path().to_path_buf();
@@ -733,7 +743,8 @@ mod tests {
         // Cleanup is spawned after Completed is persisted.
         sleep(Duration::from_millis(100)).await;
 
-        assert!(!parts.exists());
+        assert!(!parts_dir.exists());
+        assert!(!parts::parts_root(dir.path()).exists());
     }
 
     #[tokio::test]
@@ -810,7 +821,6 @@ mod tests {
             JobId(1),
             JobEvent::Resolved(Selection {
                 asked: Quality::P720,
-                actual: Quality::P720,
             }),
             None,
             Some(SegmentCursor::new(3)),
@@ -850,7 +860,6 @@ mod tests {
                 JobId(1),
                 JobEvent::Resolved(Selection {
                     asked: Quality::P720,
-                    actual: Quality::P720,
                 }),
                 None,
                 Some(SegmentCursor::new(3)),

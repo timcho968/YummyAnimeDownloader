@@ -14,6 +14,7 @@ use transmux::progressive::ProgressiveMuxStage;
 use transmux::{DemuxEvent, StreamingTsDemux, TrackSpec, TsDemuxLimits};
 use yummy_core::Bytes;
 
+use crate::parts;
 use crate::ports::{MediaPort, MuxError, MuxRequest};
 
 const MOVIE_TIMESCALE: u32 = 1000;
@@ -82,7 +83,7 @@ fn mux_blocking(request: &MuxRequest) -> Result<Bytes, MuxError> {
     }
     // Temp lives with the segments, so it is removed with the job's parts and
     // can never be left behind in the downloads folder.
-    let temp = request.segments_dir.join("output.mp4.part");
+    let temp = parts::mux_temp(&request.segments_dir);
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -168,11 +169,7 @@ fn feed_dir(
         .filter_map(|entry| {
             let path = entry.path();
             let name = path.file_name()?.to_str()?;
-            let index = name
-                .strip_prefix("seg-")?
-                .strip_suffix(".ts")?
-                .parse::<u32>()
-                .ok()?;
+            let index = parts::segment_index(name)?;
             if total_segments.is_some_and(|total| index >= total) {
                 return None;
             }
