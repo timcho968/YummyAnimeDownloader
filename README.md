@@ -1,54 +1,82 @@
-князь недоволен, света и связи нету. В условиях джуглей с ракетами я создал этот реп.
+# YummyAnime Downloader
 
-# YummyAnimeDownloader
-<img width="2205" height="1279" alt="изображение" src="https://github.com/user-attachments/assets/2ae26c12-ed14-4329-83b1-cfde79ea45b5" />
+Скачивание аниме с YummyAnime через плеер Kodik: ссылки, HLS-сегменты и сборка MP4 — целиком на Rust, без Python, Playwright и ffmpeg.
 
-Скачивание аниме с [YummyAnime](https://ru.yummyani.me) через Kodik и Sibnet плееры.
+## Скачать
 
-## Возможности
+1. Открой **Releases** этого репозитория.
+2. Скачай архив под свою ОС:
+   - Windows: `yummy-windows-x86_64.zip`
+   - Linux: `yummy-linux-x86_64.tar.gz`
+3. Распакуй и запусти:
+   - Windows: `yummy.exe` (двойной клик)
+   - Linux: `chmod +x yummy && ./yummy`
+4. Браузер откроется сам на http://127.0.0.1:8000
 
-- Поиск аниме по ссылке с YummyAnime
-- Выбор озвучки, плеера и качества
-- Выбор диапазона серий
-- Параллельное скачивание серий
-- Прогресс-бар в реальном времени (WebSocket)
+Файлы сохраняются в папку `downloads` рядом с программой.
 
-## Требования
+> Windows может показать SmartScreen «Windows protected your PC» — это нормально для неподписанного open-source бинарника: «More info» → «Run anyway».
 
-- Python 3.10+
-- [ffmpeg](https://ffmpeg.org/) (для склейки сегментов)
+## Как это работает
 
-## Установка и запуск
+- **Ссылки Kodik** получаются напрямую через внутренний `POST /ftor` плеера. Браузер и Playwright не нужны.
+- **Сегменты** качаются параллельно и складываются в `.parts/<job>/`.
+- **MP4** собирается транспортером `transmux` (чистый Rust): TS → progressive MP4 с fast-start.
+- **Сеть**: при обрыве задача уходит в ожидание и продолжает с уже скачанных сегментов; протухшие ссылки перерезолвливаются.
+- **Состояние** каждой серии — явная машина состояний (`Queued → Resolving → Ready → Downloading → Muxing → Completed`), недопустимые переходы невозможны.
+
+## Собрать из исходников
+
+Нужны Rust (stable) и `trunk` для WASM-фронтенда. На Windows в репозитории есть изолированный тулчейн в `.toolchain/` и `dev.bat`.
 
 ### Windows
 
 ```bat
-git clone https://github.com/timcho968/YummyAnimeDownloader.git
-cd YummyAnimeDownloader
-start.bat
+build.bat
 ```
 
-Скрипт сам установит зависимости, Playwright и запустит сервер.
+Результат: `dist\yummy-windows-x86_64.zip` (внутри `yummy.exe`, README и LICENSE).
 
-### Linux / macOS
+### Linux
 
 ```bash
-git clone https://github.com/timcho968/YummyAnimeDownloader.git
-cd YummyAnimeDownloader
-chmod +x start.sh kill.sh
-./start.sh
+./build.sh
 ```
 
-Скрипт сам создаст `.venv`, установит зависимости и Playwright при первом запуске.
+Результат: `dist/yummy-linux-x86_64.tar.gz`.
 
-### Остановка сервера
+Для разработки на Windows: `dev.bat cargo test`, `dev.bat cargo run -p yummy-server`, `dev.bat trunk serve` (в папке `web`).
 
-| Windows | Linux/macOS |
-|---------|-------------|
-| `kill_server.bat` | `./kill.sh` |
+## Использование
 
-Открой http://localhost:8000 в браузере.
+1. Вставь ссылку на аниме с `yummyani.me` (или `old.yummyani.me`)
+2. Выбери озвучку (список отсортирован по просмотрам), качество и серии
+3. «Скачать выбранные»
+
+Файлы пишутся в `downloads/<название>/<озвучка>/EP01.mp4`.
+
+### Флаги
+
+```
+yummy --download-dir <path> --port <port> --parallel <1..16>
+```
+
+По умолчанию: `downloads` рядом с бинарником, порт `8000`, 4 параллельные серии.
+
+## Архитектура
+
+```
+core/     типы, инварианты, машина состояний (компилируется и в WASM)
+server/   порты + адаптеры (Yani, Kodik, HTTP, transmux) + менеджер задач + Axum
+web/      Leptos (CSR) + trunk, использует те же типы из core
+```
+
+## Ограничения
+
+- Поддерживается только плеер Kodik; остальные серии помечаются в бейдже озвучки как недоступные.
+- Нет истории загрузок между запусками, поиска по названию и отмены задач.
+- Поддерживаются H.264/AAC HLS-потоки Kodik; экзотические кодеки дают явную ошибку, а не битый файл.
 
 ## Лицензия
 
-MIT
+MIT, см. `LICENSE`.

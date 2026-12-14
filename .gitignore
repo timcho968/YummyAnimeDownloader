@@ -1,8 +1,8 @@
-config.json
-debug.log
+.toolchain/
 downloads/
-__pycache__/
-*.pyc
-*.pyo
-.env
-.venv/
+logs/
+*.pdb
+
+# release packages and the generated frontend bundle
+/dist/
+web/dist/

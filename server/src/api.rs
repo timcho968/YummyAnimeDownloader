@@ -1,0 +1,272 @@
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
+use axum::http::{header, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use rust_embed::RustEmbed;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use url::Url;
+use yummy_core::{Anime, EpisodeNumber, Job, JobId, JobUpdate, Quality, Slug};
+
+use crate::jobs::Command;
+use crate::ports::{CatalogError, CatalogPort};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub manager: mpsc::Sender<Command>,
+    pub catalog: Arc<dyn CatalogPort>,
+    pub events: broadcast::Sender<JobUpdate>,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/anime", get(anime))
+        .route("/api/jobs", get(list_jobs).post(create_jobs))
+        .route("/ws", get(ws))
+        .fallback(static_handler)
+        .with_state(state)
+}
+
+#[derive(Debug, Deserialize)]
+struct AnimeQuery {
+    url: String,
+}
+
+async fn anime(
+    State(state): State<AppState>,
+    Query(query): Query<AnimeQuery>,
+) -> Result<Json<Anime>, ApiError> {
+    let slug = slug_from_input(&query.url)?;
+    let anime = state
+        .catalog
+        .anime(&slug)
+        .await
+        .map_err(ApiError::catalog)?;
+    Ok(Json(anime))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateJobsRequest {
+    anime_url: String,
+    dubbing: String,
+    quality: u16,
+    episodes: Vec<u16>,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateJobsResponse {
+    ids: Vec<JobId>,
+}
+
+async fn create_jobs(
+    State(state): State<AppState>,
+    Json(request): Json<CreateJobsRequest>,
+) -> Result<Json<CreateJobsResponse>, ApiError> {
+    let slug = slug_from_input(&request.anime_url)?;
+    let anime = state
+        .catalog
+        .anime(&slug)
+        .await
+        .map_err(ApiError::catalog)?;
+    let quality = Quality::new(request.quality)
+        .map_err(|error| ApiError::bad_request("bad_quality", error.to_string()))?;
+
+    let mut episodes = Vec::with_capacity(request.episodes.len());
+    for number in request.episodes {
+        let number = EpisodeNumber::new(number)
+            .map_err(|error| ApiError::bad_request("bad_episode", error.to_string()))?;
+        episodes.push(number);
+    }
+
+    let (reply, receiver) = oneshot::channel();
+    state
+        .manager
+        .send(Command::CreateBatch {
+            anime,
+            dubbing: request.dubbing,
+            quality,
+            episodes,
+            reply,
+        })
+        .await
+        .map_err(|_| ApiError::internal("менеджер загрузок остановлен"))?;
+
+    let ids = receiver
+        .await
+        .map_err(|_| ApiError::internal("менеджер не ответил"))?
+        .map_err(|message| ApiError::bad_request("invalid_selection", message))?;
+
+    Ok(Json(CreateJobsResponse { ids }))
+}
+
+async fn list_jobs(State(state): State<AppState>) -> Result<Json<Vec<Job>>, ApiError> {
+    let jobs = snapshot(&state).await?;
+    Ok(Json(jobs))
+}
+
+async fn ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    ws.on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+async fn handle_socket(mut socket: WebSocket, state: AppState) {
+    let mut updates = state.events.subscribe();
+
+    if !send_snapshot(&mut socket, &state).await {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            update = updates.recv() => {
+                match update {
+                    Ok(update) => {
+                        let Ok(text) = serde_json::to_string(&update) else { continue; };
+                        if socket.send(Message::Text(text.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !send_snapshot(&mut socket, &state).await {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+            message = socket.recv() => {
+                match message {
+                    None => return,
+                    Some(Ok(Message::Close(_))) => return,
+                    Some(Err(_)) => return,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn send_snapshot(socket: &mut WebSocket, state: &AppState) -> bool {
+    let Ok(jobs) = snapshot(state).await else {
+        return false;
+    };
+    let Ok(text) = serde_json::to_string(&JobUpdate::Snapshot { jobs }) else {
+        return false;
+    };
+    socket.send(Message::Text(text.into())).await.is_ok()
+}
+
+async fn snapshot(state: &AppState) -> Result<Vec<Job>, ApiError> {
+    let (reply, receiver) = oneshot::channel();
+    state
+        .manager
+        .send(Command::Snapshot { reply })
+        .await
+        .map_err(|_| ApiError::internal("менеджер загрузок остановлен"))?;
+    receiver
+        .await
+        .map_err(|_| ApiError::internal("менеджер не ответил"))
+}
+
+fn slug_from_input(raw: &str) -> Result<Slug, ApiError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(ApiError::bad_request("empty_url", "ссылка пустая"));
+    }
+
+    let path = if raw.contains('/') {
+        let url = if raw.starts_with("http://") || raw.starts_with("https://") {
+            Url::parse(raw)
+        } else {
+            Url::parse(&format!("https://{raw}"))
+        }
+        .map_err(|error| ApiError::bad_request("bad_url", error.to_string()))?;
+        url.path().to_owned()
+    } else {
+        raw.to_owned()
+    };
+
+    let mut candidate = path.trim_matches('/');
+    for prefix in ["catalog/item/", "anime/"] {
+        if let Some(rest) = candidate.strip_prefix(prefix) {
+            candidate = rest;
+            break;
+        }
+    }
+    let candidate = candidate.split('/').next().unwrap_or(candidate);
+
+    Slug::parse(candidate).map_err(|error| ApiError::bad_request("bad_url", error.to_string()))
+}
+
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "internal",
+            message: message.into(),
+        }
+    }
+
+    fn catalog(error: CatalogError) -> Self {
+        let status = match error {
+            CatalogError::Http(404) => StatusCode::NOT_FOUND,
+            CatalogError::Http(_) | CatalogError::Network(_) | CatalogError::Parse(_) => {
+                StatusCode::BAD_GATEWAY
+            }
+        };
+        Self {
+            status,
+            code: "catalog",
+            message: error.to_string(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = serde_json::json!({
+            "error": {
+                "code": self.code,
+                "message": self.message,
+            }
+        });
+        (self.status, Json(body)).into_response()
+    }
+}
+
+#[derive(RustEmbed)]
+#[folder = "../web/dist"]
+struct Assets;
+
+async fn static_handler(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    let Some(content) = Assets::get(path) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    Response::builder()
+        .header(header::CONTENT_TYPE, mime.as_ref())
+        .body(Body::from(content.data.into_owned()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}

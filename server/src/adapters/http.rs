@@ -1,0 +1,426 @@
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::Client;
+use url::Url;
+use yummy_core::{SegmentCursor, Stream};
+
+use crate::ports::{
+    DownloadError, DownloadFailure, DownloadOutcome, DownloadRequest, DownloaderPort,
+    ProgressEvent, ProgressSink,
+};
+
+pub struct HttpDownloader {
+    client: Client,
+    concurrency: usize,
+}
+
+impl HttpDownloader {
+    pub fn new(concurrency: u8) -> Self {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .expect("reqwest client");
+        Self {
+            client,
+            concurrency: usize::from(concurrency.max(1)),
+        }
+    }
+}
+
+#[async_trait]
+impl DownloaderPort for HttpDownloader {
+    async fn download(
+        &self,
+        request: DownloadRequest<'_>,
+        progress: &dyn ProgressSink,
+    ) -> Result<DownloadOutcome, DownloadFailure> {
+        let headers = header_map(request.stream);
+
+        let playlist = match self
+            .client
+            .get(request.stream.url.clone())
+            .headers(headers.clone())
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                return Err(DownloadFailure {
+                    error: DownloadError::Network(error.to_string()),
+                    resume: request.resume.unwrap_or_else(|| SegmentCursor::new(0)),
+                });
+            }
+        };
+
+        let status = playlist.status();
+        if matches!(status.as_u16(), 403 | 404) {
+            return Err(DownloadFailure {
+                error: DownloadError::LinksExpired,
+                resume: request.resume.unwrap_or_else(|| SegmentCursor::new(0)),
+            });
+        }
+        if !status.is_success() {
+            return Err(DownloadFailure {
+                error: DownloadError::Http(status.as_u16()),
+                resume: request.resume.unwrap_or_else(|| SegmentCursor::new(0)),
+            });
+        }
+
+        let base = playlist.url().clone();
+        let text = match playlist.text().await {
+            Ok(text) => text,
+            Err(error) => {
+                return Err(DownloadFailure {
+                    error: DownloadError::Network(error.to_string()),
+                    resume: request.resume.unwrap_or_else(|| SegmentCursor::new(0)),
+                });
+            }
+        };
+
+        let segments = match parse_media_playlist(&base, &text) {
+            Ok(segments) => segments,
+            Err(error) => {
+                return Err(DownloadFailure {
+                    error,
+                    resume: request.resume.unwrap_or_else(|| SegmentCursor::new(0)),
+                });
+            }
+        };
+
+        let total = segments.len() as u32;
+        let mut cursor = match request.resume {
+            Some(cursor) if cursor.total() == total => cursor,
+            _ => SegmentCursor::new(total),
+        };
+
+        if let Err(error) = tokio::fs::create_dir_all(&request.parts_dir).await {
+            return Err(DownloadFailure {
+                error: DownloadError::Io(error.to_string()),
+                resume: cursor,
+            });
+        }
+
+        let mut downloaded = existing_bytes(&request.parts_dir, &cursor).await;
+        let missing = cursor.missing();
+        progress.update(ProgressEvent {
+            done: downloaded,
+            total: None,
+            speed_bps: 0,
+            segments_done: cursor.done_count(),
+            segments_total: cursor.total(),
+        });
+
+        if missing.is_empty() {
+            return Ok(DownloadOutcome {
+                resume: cursor,
+            });
+        }
+
+        let mut stream = futures::stream::iter(missing.into_iter().map(|index| {
+            let client = self.client.clone();
+            let headers = headers.clone();
+            let url = segments[index as usize].clone();
+            let path = request.parts_dir.join(format!("seg-{index:05}.ts"));
+            async move {
+                let result = download_segment(&client, &url, &headers, &path).await;
+                (index, result)
+            }
+        }))
+        .buffer_unordered(self.concurrency);
+
+        let started = Instant::now();
+        let mut last_bytes = downloaded;
+        let mut last_report = Instant::now();
+
+        while let Some((index, result)) = stream.next().await {
+            match result {
+                Ok(size) => {
+                    cursor.mark(index);
+                    downloaded += size;
+                    let now = Instant::now();
+                    if now.duration_since(last_report) >= Duration::from_millis(400) {
+                        let elapsed = now.duration_since(started).as_secs_f64();
+                        let speed = if elapsed > 0.0 {
+                            ((downloaded - last_bytes) as f64 / elapsed) as u64
+                        } else {
+                            0
+                        };
+                        last_bytes = downloaded;
+                        last_report = now;
+                        progress.update(ProgressEvent {
+                            done: downloaded,
+                            total: None,
+                            speed_bps: speed,
+                            segments_done: cursor.done_count(),
+                            segments_total: cursor.total(),
+                        });
+                    }
+                }
+                Err(error) => {
+                    return Err(DownloadFailure {
+                        error,
+                        resume: cursor,
+                    });
+                }
+            }
+        }
+
+        progress.update(ProgressEvent {
+            done: downloaded,
+            total: None,
+            speed_bps: 0,
+            segments_done: cursor.done_count(),
+            segments_total: cursor.total(),
+        });
+
+        Ok(DownloadOutcome {
+            resume: cursor,
+        })
+    }
+}
+
+async fn download_segment(
+    client: &Client,
+    url: &Url,
+    headers: &HeaderMap,
+    path: &Path,
+) -> Result<u64, DownloadError> {
+    let response = client
+        .get(url.clone())
+        .headers(headers.clone())
+        .send()
+        .await
+        .map_err(|error| DownloadError::Network(error.to_string()))?;
+
+    let status = response.status();
+    if matches!(status.as_u16(), 403 | 404) {
+        return Err(DownloadError::LinksExpired);
+    }
+    if !status.is_success() {
+        return Err(DownloadError::Http(status.as_u16()));
+    }
+
+    let data = response
+        .bytes()
+        .await
+        .map_err(|error| DownloadError::Network(error.to_string()))?;
+    if data.is_empty() {
+        return Err(DownloadError::Incomplete("пустой сегмент".to_owned()));
+    }
+
+    let temp = path.with_file_name(format!(
+        "{}.part",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("segment.ts")
+    ));
+    if let Err(error) = tokio::fs::write(&temp, &data).await {
+        return Err(DownloadError::Io(error.to_string()));
+    }
+    if let Err(error) = tokio::fs::rename(&temp, path).await {
+        return Err(DownloadError::Io(error.to_string()));
+    }
+    Ok(data.len() as u64)
+}
+
+async fn existing_bytes(dir: &Path, cursor: &SegmentCursor) -> u64 {
+    let mut total = 0u64;
+    for index in 0..cursor.total() {
+        if !cursor.is_done(index) {
+            continue;
+        }
+        let path = dir.join(format!("seg-{index:05}.ts"));
+        if let Ok(metadata) = tokio::fs::metadata(path).await {
+            total += metadata.len();
+        }
+    }
+    total
+}
+
+fn header_map(stream: &Stream) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (name, value) in &stream.headers {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            map.insert(name, value);
+        }
+    }
+    map
+}
+
+fn parse_media_playlist(base: &Url, text: &str) -> Result<Vec<Url>, DownloadError> {
+    if text.contains("#EXT-X-STREAM-INF") {
+        return Err(DownloadError::Unsupported(
+            "master playlist вместо media playlist".to_owned(),
+        ));
+    }
+
+    let mut segments = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXT-X-KEY")
+            || line.starts_with("#EXT-X-MAP")
+            || line.starts_with("#EXT-X-BYTERANGE")
+        {
+            return Err(DownloadError::Unsupported(line.to_owned()));
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let url = base
+            .join(line)
+            .map_err(|error| DownloadError::Parse(error.to_string()))?;
+        segments.push(url);
+    }
+
+    if segments.is_empty() {
+        return Err(DownloadError::Parse("в плейлисте нет сегментов".to_owned()));
+    }
+    Ok(segments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yummy_core::Quality;
+
+    fn base() -> Url {
+        Url::parse("https://cdn.test/path/playlist.m3u8").unwrap()
+    }
+
+    #[test]
+    fn parses_media_playlist() {
+        let segments = parse_media_playlist(
+            &base(),
+            "#EXTM3U\n#EXTINF:6,\n./a.ts\n#EXTINF:6,\n../b.ts\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].as_str(), "https://cdn.test/path/a.ts");
+        assert_eq!(segments[1].as_str(), "https://cdn.test/b.ts");
+    }
+
+    #[test]
+    fn rejects_unsupported_playlists() {
+        for playlist in [
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n",
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\nseg.ts\n",
+            "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\nseg.m4s\n",
+            "#EXTM3U\n#EXT-X-BYTERANGE:100@0\nseg.ts\n",
+            "#EXTM3U\n",
+        ] {
+            assert!(parse_media_playlist(&base(), playlist).is_err());
+        }
+    }
+
+    #[test]
+    fn headers_are_forwarded() {
+        let stream = Stream {
+            quality: Quality::P720,
+            kind: yummy_core::StreamKind::Hls,
+            url: base(),
+            headers: vec![("Referer".into(), "https://yummyani.me/".into())],
+        };
+        let map = header_map(&stream);
+        assert_eq!(map.get("referer").unwrap(), "https://yummyani.me/");
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use yummy_core::{Quality, StreamKind};
+
+    struct NoProgress;
+
+    impl ProgressSink for NoProgress {
+        fn update(&self, _: ProgressEvent) {}
+    }
+
+    fn stream(server: &MockServer) -> Stream {
+        Stream {
+            quality: Quality::P720,
+            kind: StreamKind::Hls,
+            url: Url::parse(&format!("{}/playlist.m3u8", server.uri())).unwrap(),
+            headers: Vec::new(),
+        }
+    }
+
+    async fn mount(server: &MockServer, fail: Option<usize>) {
+        let mut playlist = String::from("#EXTM3U\n");
+        for index in 0..4 {
+            playlist.push_str(&format!("#EXTINF:1,\n{}/seg/{index}.ts\n", server.uri()));
+            let route = format!("/seg/{index}.ts");
+            let response = if fail == Some(index) {
+                ResponseTemplate::new(500)
+            } else {
+                ResponseTemplate::new(200).set_body_bytes(vec![7u8; 32])
+            };
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(response)
+                .mount(server)
+                .await;
+        }
+        playlist.push_str("#EXT-X-ENDLIST\n");
+        Mock::given(method("GET"))
+            .and(path("/playlist.m3u8"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(playlist))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn resumes_after_server_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = MockServer::start().await;
+        mount(&first, Some(2)).await;
+
+        let downloader = HttpDownloader::new(1);
+        let failure = downloader
+            .download(
+                DownloadRequest {
+                    stream: &stream(&first),
+                    parts_dir: dir.path().to_path_buf(),
+                    resume: None,
+                },
+                &NoProgress,
+            )
+            .await
+            .expect_err("segment 2 returns 500");
+
+        assert!(failure.resume.is_done(0));
+        assert!(failure.resume.is_done(1));
+        assert!(!failure.resume.is_done(2));
+
+        let second = MockServer::start().await;
+        mount(&second, None).await;
+        let outcome = downloader
+            .download(
+                DownloadRequest {
+                    stream: &stream(&second),
+                    parts_dir: dir.path().to_path_buf(),
+                    resume: Some(failure.resume),
+                },
+                &NoProgress,
+            )
+            .await
+            .expect("resume completes");
+
+        assert!(outcome.resume.is_complete());
+        for index in 0..4 {
+            assert!(dir.path().join(format!("seg-{index:05}.ts")).exists());
+        }
+    }
+}

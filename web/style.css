@@ -405,3 +405,124 @@ h3 {
 .download-dir-group button:hover {
     background: #444;
 }
+
+.job-title {
+    font-weight: 600;
+    color: #fff;
+}
+
+.job-meta {
+    font-size: 12px;
+    color: #888;
+}
+
+.job-error {
+    color: #e74c3c;
+    font-size: 12px;
+}
+
+.job-output {
+    color: #00b894;
+    font-size: 12px;
+    word-break: break-all;
+}
+
+.progress-bar.indeterminate {
+    width: 40%;
+    background: linear-gradient(90deg, #6c5ce7, #a29bfe, #6c5ce7);
+    animation: indeterminate 1.4s linear infinite;
+}
+
+@keyframes indeterminate {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(350%); }
+}
+
+.dubbing-block {
+    margin-bottom: 15px;
+}
+
+.dubbing-block > label {
+    display: block;
+    font-size: 13px;
+    color: #888;
+    margin-bottom: 8px;
+}
+
+.dubbing-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 260px;
+    overflow-y: auto;
+    padding-right: 4px;
+}
+
+.dubbing-card {
+    text-align: left;
+    background: #1a1a1a;
+    border: 1px solid #2a2a2a;
+    border-radius: 8px;
+    padding: 10px 12px;
+    cursor: pointer;
+    color: #e0e0e0;
+    font: inherit;
+    transition: border-color 0.2s, background 0.2s;
+}
+
+.dubbing-card:hover {
+    border-color: #6c5ce7;
+    background: #222;
+}
+
+.dubbing-card.selected {
+    border-color: #6c5ce7;
+    background: rgba(108, 92, 231, 0.18);
+}
+
+.dubbing-card.disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.dubbing-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+}
+
+.dubbing-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: #fff;
+}
+
+.dubbing-badge {
+    font-size: 11px;
+    color: #aaa;
+    background: #2a2a2a;
+    border-radius: 4px;
+    padding: 2px 6px;
+    white-space: nowrap;
+}
+
+.dubbing-meta {
+    font-size: 11px;
+    color: #888;
+    margin-top: 4px;
+}
+
+.dubbing-bar-container {
+    height: 4px;
+    background: #2a2a2a;
+    border-radius: 2px;
+    overflow: hidden;
+    margin-top: 6px;
+}
+
+.dubbing-bar {
+    height: 100%;
+    background: #6c5ce7;
+    border-radius: 2px;
+}
