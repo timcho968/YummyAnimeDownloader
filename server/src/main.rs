@@ -24,13 +24,30 @@ use settings::{PARALLEL, PORT};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    init_tracing();
-
     let download_dir = Arc::new(RwLock::new(settings::load_download_dir()));
     let current_dir = download_dir
         .read()
         .map_err(|_| std::io::Error::other("settings lock poisoned"))?
         .clone();
+
+    let url = format!("http://127.0.0.1:{PORT}");
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", PORT)).await {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            if existing_instance(&url).await {
+                eprintln!("already running: {url}");
+                let _ = open::that(&url);
+                return Ok(());
+            }
+            return Err(format!("порт {PORT} занят другим приложением").into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    // Only the instance that owns the port may truncate the log or touch the
+    // job store and parts.
+    init_tracing();
+
     if let Err(error) = std::fs::create_dir_all(&current_dir) {
         // Keep the UI reachable: the user can still change the folder in settings.
         tracing::warn!(
@@ -47,21 +64,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         probe: Arc::new(HttpProbe::new()),
     });
 
-    let url = format!("http://127.0.0.1:{PORT}");
-    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", PORT)).await {
-        Ok(listener) => listener,
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            if existing_instance(&url).await {
-                tracing::info!("already running: {url}");
-                let _ = open::that(&url);
-                return Ok(());
-            }
-            return Err(format!("порт {PORT} занят другим приложением").into());
-        }
-        Err(error) => return Err(error.into()),
-    };
-
-    // Only the instance that owns the port may touch the job store and parts.
     let restored = store::load();
     store::clean_parts(&current_dir, &restored);
 

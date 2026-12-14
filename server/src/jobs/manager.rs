@@ -343,11 +343,7 @@ impl Manager {
                     // Completed is persisted already; a crash during cleanup is
                     // handled by the startup cleaner.
                     tokio::spawn(async move {
-                        if let Err(error) = tokio::fs::remove_dir_all(&parts_dir).await {
-                            // Windows can report "not empty" for a moment when an
-                            // antivirus still holds a deleted segment handle.
-                            tracing::warn!("could not remove {}: {error}", parts_dir.display());
-                        }
+                        parts::remove_dir(&parts_dir).await;
                         parts::remove_empty_root(&download_dir);
                     });
                 }
