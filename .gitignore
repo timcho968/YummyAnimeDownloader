@@ -7,3 +7,6 @@ logs/
 /dist/
 web/dist/
 config.json
+config.json.tmp
+jobs.json
+jobs.json.tmp

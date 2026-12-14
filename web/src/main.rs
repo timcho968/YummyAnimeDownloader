@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use futures::StreamExt;
 use gloo_net::http::Request;
@@ -56,34 +58,48 @@ fn App() -> impl IntoView {
         websocket_loop(jobs, progress).await;
     });
 
-    let load = move |_| {
-        let input = url.get();
-        spawn_local(async move {
-            status_error.set(false);
-            status.set("Загрузка...".to_owned());
-            match fetch_anime(&input).await {
-                Ok(anime_value) => {
-                    let first_dubbing = anime_value
-                        .dubbings
-                        .iter()
-                        .find(|dubbing| dubbing.available > 0)
-                        .or_else(|| anime_value.dubbings.first())
-                        .map(|dubbing| dubbing.name.clone())
-                        .unwrap_or_default();
-                    dubbing.set(first_dubbing);
-                    selected.set(HashSet::new());
-                    status.set(format!(
-                        "Серий доступно: {}",
-                        anime_value.episodes.len()
-                    ));
-                    anime.set(Some(anime_value));
+    let load_seq = Rc::new(Cell::new(0u64));
+    let load = {
+        let load_seq = load_seq.clone();
+        move |_| {
+            let input = url.get();
+            let seq = load_seq.get() + 1;
+            load_seq.set(seq);
+            let load_seq = load_seq.clone();
+            spawn_local(async move {
+                status_error.set(false);
+                status.set("Загрузка...".to_owned());
+                match fetch_anime(&input).await {
+                    Ok(anime_value) => {
+                        // A slower earlier request must not overwrite a newer one.
+                        if load_seq.get() != seq {
+                            return;
+                        }
+                        let first_dubbing = anime_value
+                            .dubbings
+                            .iter()
+                            .find(|dubbing| dubbing.available > 0)
+                            .or_else(|| anime_value.dubbings.first())
+                            .map(|dubbing| dubbing.name.clone())
+                            .unwrap_or_default();
+                        dubbing.set(first_dubbing);
+                        selected.set(HashSet::new());
+                        status.set(format!(
+                            "Серий доступно: {}",
+                            anime_value.episodes.len()
+                        ));
+                        anime.set(Some(anime_value));
+                    }
+                    Err(error) => {
+                        if load_seq.get() != seq {
+                            return;
+                        }
+                        status_error.set(true);
+                        status.set(format!("Ошибка: {error}"));
+                    }
                 }
-                Err(error) => {
-                    status_error.set(true);
-                    status.set(format!("Ошибка: {error}"));
-                }
-            }
-        });
+            });
+        }
     };
 
     let save_settings = move |_| {
@@ -459,6 +475,7 @@ fn App() -> impl IntoView {
                                         }
                                     }
                                 >
+                                    <option value="1080">"1080p"</option>
                                     <option value="720">"720p"</option>
                                     <option value="480">"480p"</option>
                                     <option value="360">"360p"</option>
@@ -691,8 +708,24 @@ async fn websocket_loop(
                     continue;
                 };
                 match update {
-                    JobUpdate::Snapshot { jobs: mut list } => {
+                    JobUpdate::Snapshot {
+                        jobs: mut list,
+                        progress: snapshot_progress,
+                    } => {
                         list.sort_by_key(|job| job.id.0);
+                        let mut map = HashMap::new();
+                        for info in snapshot_progress {
+                            map.insert(
+                                info.id,
+                                ProgressInfo {
+                                    done: info.done,
+                                    speed_bps: info.speed_bps,
+                                    segments_done: info.segments_done,
+                                    segments_total: info.segments_total,
+                                },
+                            );
+                        }
+                        progress.set(map);
                         jobs.set(list);
                     }
                     JobUpdate::State { job } => {

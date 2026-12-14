@@ -255,7 +255,10 @@ fn drain(
 }
 
 fn io_error(error: std::io::Error) -> MuxError {
-    MuxError::Io(error.to_string())
+    MuxError::Io {
+        kind: error.kind(),
+        message: error.to_string(),
+    }
 }
 
 fn mux_error(error: transmux::Error) -> MuxError {

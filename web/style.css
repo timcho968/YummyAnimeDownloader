@@ -366,6 +366,8 @@ h3 {
 .job-error {
     color: #e74c3c;
     font-size: 12px;
+    min-width: 0;
+    word-break: break-word;
 }
 
 .job-output {

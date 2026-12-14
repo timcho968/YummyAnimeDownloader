@@ -127,7 +127,7 @@ impl JobError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentCursor {
     done: BTreeSet<u32>,
     total: u32,

@@ -3,8 +3,9 @@ use std::sync::{Arc, RwLock};
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -14,7 +15,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use url::Url;
 use yummy_core::{Anime, EpisodeNumber, Job, JobId, JobUpdate, Quality, Slug};
 
-use crate::jobs::Command;
+use crate::jobs::{Command, SnapshotData};
 use crate::ports::{CatalogError, CatalogPort};
 use crate::settings;
 
@@ -34,7 +35,29 @@ pub fn router(state: AppState) -> Router {
         .route("/api/settings", get(get_settings).post(update_settings))
         .route("/ws", get(ws))
         .fallback(static_handler)
+        .layer(middleware::from_fn(local_host))
         .with_state(state)
+}
+
+/// The app only listens on 127.0.0.1. Rejecting foreign Host headers blocks
+/// DNS-rebinding pages from reaching the local API.
+async fn local_host(request: Request, next: Next) -> Response {
+    if !is_local_host(request.headers()) {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    next.run(request).await
+}
+
+fn is_local_host(headers: &HeaderMap) -> bool {
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == format!("127.0.0.1:{}", settings::PORT)
+        || host == format!("localhost:{}", settings::PORT)
 }
 
 #[derive(Debug, Serialize)]
@@ -162,8 +185,8 @@ async fn create_jobs(
 }
 
 async fn list_jobs(State(state): State<AppState>) -> Result<Json<Vec<Job>>, ApiError> {
-    let jobs = snapshot(&state).await?;
-    Ok(Json(jobs))
+    let snapshot = snapshot(&state).await?;
+    Ok(Json(snapshot.jobs))
 }
 
 async fn retry_job(
@@ -260,16 +283,19 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
 }
 
 async fn send_snapshot(socket: &mut WebSocket, state: &AppState) -> bool {
-    let Ok(jobs) = snapshot(state).await else {
+    let Ok(snapshot) = snapshot(state).await else {
         return false;
     };
-    let Ok(text) = serde_json::to_string(&JobUpdate::Snapshot { jobs }) else {
+    let Ok(text) = serde_json::to_string(&JobUpdate::Snapshot {
+        jobs: snapshot.jobs,
+        progress: snapshot.progress,
+    }) else {
         return false;
     };
     socket.send(Message::Text(text.into())).await.is_ok()
 }
 
-async fn snapshot(state: &AppState) -> Result<Vec<Job>, ApiError> {
+async fn snapshot(state: &AppState) -> Result<SnapshotData, ApiError> {
     let (reply, receiver) = oneshot::channel();
     state
         .manager
@@ -399,6 +425,24 @@ mod tests {
             "127.0.0.1:28473",
             Some("http://127.0.0.1:1234")
         )));
+    }
+
+    #[test]
+    fn host_must_be_loopback() {
+        let mut map = HeaderMap::new();
+        map.insert(header::HOST, "127.0.0.1:28473".parse().unwrap());
+        assert!(is_local_host(&map));
+
+        map.insert(header::HOST, "LOCALHOST:28473".parse().unwrap());
+        assert!(is_local_host(&map));
+
+        map.insert(header::HOST, "evil.example:28473".parse().unwrap());
+        assert!(!is_local_host(&map));
+
+        map.insert(header::HOST, "127.0.0.1:1234".parse().unwrap());
+        assert!(!is_local_host(&map));
+
+        assert!(!is_local_host(&HeaderMap::new()));
     }
 }
 

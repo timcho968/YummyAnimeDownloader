@@ -10,8 +10,8 @@ use yummy_core::{
 
 use super::Command;
 use crate::ports::{
-    Adapters, DownloadError, DownloadFailure, DownloadRequest, MuxError, MuxRequest, ProgressEvent,
-    ProgressSink, ResolveError,
+    Adapters, DownloadFailure, DownloadRequest, Failure, MuxRequest, ProgressEvent, ProgressSink,
+    policy,
 };
 
 pub async fn run(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
@@ -82,8 +82,8 @@ async fn resolve(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
             download(job, streams, adapters, tx).await;
         }
         Err(error) => {
-            let (wait, job_error) = classify_resolve(error);
-            match wait {
+            let (selected, job_error) = classify(error.failure(), Stage::Resolve, &error);
+            match selected.wait {
                 Some(reason) => {
                     emit(
                         &tx,
@@ -103,7 +103,7 @@ async fn resolve(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
                         job.id,
                         JobEvent::Fail {
                             error: job_error,
-                            retryable: false,
+                            retryable: selected.retryable,
                         },
                         None,
                         None,
@@ -161,8 +161,8 @@ async fn download(job: Job, streams: StreamSet, adapters: Arc<Adapters>, tx: mps
             mux(job, adapters, tx).await;
         }
         Err(DownloadFailure { error, resume }) => {
-            let (wait, job_error) = classify_download(error);
-            match wait {
+            let (selected, job_error) = classify(error.failure(), Stage::Download, &error);
+            match selected.wait {
                 Some(reason) => {
                     emit(
                         &tx,
@@ -182,7 +182,7 @@ async fn download(job: Job, streams: StreamSet, adapters: Arc<Adapters>, tx: mps
                         job.id,
                         JobEvent::Fail {
                             error: job_error,
-                            retryable: false,
+                            retryable: selected.retryable,
                         },
                         None,
                         None,
@@ -220,12 +220,19 @@ async fn mux(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
             .await;
         }
         Err(error) => {
-            let (code, transient) = match &error {
-                MuxError::Unsupported(_) => (ErrorCode::Unsupported, false),
-                MuxError::Corrupt(_) => (ErrorCode::Parse, false),
-                MuxError::Io(_) => (ErrorCode::Io, true),
+            let failure = error.failure();
+            // A locked output file (player or antivirus) is the common mux I/O
+            // case: retry briefly even when the OS reports it as denied.
+            let selected = if matches!(failure, Failure::Disk(_)) {
+                crate::ports::Policy {
+                    code: ErrorCode::Io,
+                    wait: Some(WaitReason::Server),
+                    retryable: false,
+                }
+            } else {
+                policy(failure)
             };
-            if transient {
+            if let Some(reason) = selected.wait {
                 // A locked output file or a short disk hiccup: retry the mux
                 // with the same segments instead of killing the job.
                 emit(
@@ -233,7 +240,7 @@ async fn mux(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
                     job.id,
                     JobEvent::Wait {
                         stage: Stage::Mux,
-                        reason: WaitReason::Server,
+                        reason,
                     },
                     None,
                     job.resume.clone(),
@@ -244,8 +251,8 @@ async fn mux(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
                     &tx,
                     job.id,
                     JobEvent::Fail {
-                        error: JobError::new(Stage::Mux, code, error.to_string()),
-                        retryable: false,
+                        error: JobError::new(Stage::Mux, selected.code, error.to_string()),
+                        retryable: selected.retryable,
                     },
                     None,
                     None,
@@ -287,31 +294,16 @@ async fn fail(tx: &mpsc::Sender<Command>, id: JobId, stage: Stage, message: &str
         .await;
 }
 
-fn classify_resolve(error: ResolveError) -> (Option<WaitReason>, JobError) {
-    let (code, wait) = match &error {
-        ResolveError::Network(_) => (ErrorCode::Network, Some(WaitReason::Network)),
-        ResolveError::Http(status) if *status == 429 => (ErrorCode::Http, Some(WaitReason::RateLimit)),
-        ResolveError::Http(status) if *status >= 500 => (ErrorCode::Http, Some(WaitReason::Server)),
-        ResolveError::Http(_) => (ErrorCode::Http, None),
-        ResolveError::Parse(_) => (ErrorCode::Parse, None),
-        ResolveError::NoStreams => (ErrorCode::Parse, None),
-    };
-    (wait, JobError::new(Stage::Resolve, code, error.to_string()))
-}
-
-fn classify_download(error: DownloadError) -> (Option<WaitReason>, JobError) {
-    let (code, wait) = match &error {
-        DownloadError::Network(_) => (ErrorCode::Network, Some(WaitReason::Network)),
-        DownloadError::Http(status) if *status == 429 => (ErrorCode::Http, Some(WaitReason::RateLimit)),
-        DownloadError::Http(status) if *status >= 500 => (ErrorCode::Http, Some(WaitReason::Server)),
-        DownloadError::Http(_) => (ErrorCode::Http, None),
-        DownloadError::LinksExpired => (ErrorCode::Http, Some(WaitReason::LinksExpired)),
-        DownloadError::Incomplete(_) => (ErrorCode::Network, Some(WaitReason::Server)),
-        DownloadError::Unsupported(_) => (ErrorCode::Unsupported, None),
-        DownloadError::Io(_) => (ErrorCode::Io, Some(WaitReason::Server)),
-        DownloadError::Parse(_) => (ErrorCode::Parse, None),
-    };
-    (wait, JobError::new(Stage::Download, code, error.to_string()))
+fn classify(
+    failure: Failure,
+    stage: Stage,
+    error: impl std::fmt::Display,
+) -> (crate::ports::Policy, JobError) {
+    let selected = policy(failure);
+    (
+        selected,
+        JobError::new(stage, selected.code, error.to_string()),
+    )
 }
 
 pub fn parts_dir(download_dir: &std::path::Path, id: JobId) -> PathBuf {
@@ -355,9 +347,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use url::Url;
-    use yummy_core::{
-        Bytes, JobSpec, JobState, Quality, Stream, StreamSet,
-    };
+    use yummy_core::{Bytes, JobSpec, JobState, Quality, Stream, StreamSet, WaitReason};
 
     use crate::ports::{
         DownloadError, DownloadFailure, DownloadRequest, DownloaderPort, MediaPort, MuxError,
@@ -430,22 +420,37 @@ mod tests {
     #[async_trait]
     impl MediaPort for IoMuxer {
         async fn mux(&self, _: MuxRequest) -> Result<Bytes, MuxError> {
-            Err(MuxError::Io("locked".to_owned()))
+            Err(MuxError::Io {
+                kind: std::io::ErrorKind::Other,
+                message: "locked".to_owned(),
+            })
         }
     }
 
     #[test]
     fn io_errors_are_retried() {
         for (error, expected) in [
-            (DownloadError::Io("disk".to_owned()), Some(WaitReason::Server)),
+            (
+                DownloadError::Io {
+                    kind: std::io::ErrorKind::Other,
+                    message: "disk".to_owned(),
+                },
+                Some(WaitReason::Server),
+            ),
+            (
+                DownloadError::Io {
+                    kind: std::io::ErrorKind::PermissionDenied,
+                    message: "no".to_owned(),
+                },
+                None,
+            ),
             (
                 DownloadError::Network("net".to_owned()),
                 Some(WaitReason::Network),
             ),
             (DownloadError::Unsupported("x".to_owned()), None),
         ] {
-            let (wait, _) = classify_download(error);
-            assert_eq!(wait, expected);
+            assert_eq!(crate::ports::policy(error.failure()).wait, expected);
         }
     }
 

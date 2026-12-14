@@ -6,12 +6,18 @@ cd "$DIR/web"
 trunk build --release
 
 cd "$DIR"
+if [ -d "$DIR/.toolchain/target" ]; then
+    export CARGO_TARGET_DIR="$DIR/.toolchain/target"
+else
+    export CARGO_TARGET_DIR="$DIR/target"
+fi
 cargo clean -p yummy-server
 cargo build --release -p yummy-server
 
-BIN="$DIR/target/release/yummy"
+BIN="$CARGO_TARGET_DIR/release/yummy"
 if [ ! -x "$BIN" ]; then
-    BIN="$DIR/.toolchain/target/release/yummy"
+    echo "[ERROR] binary not found: $BIN" >&2
+    exit 1
 fi
 
 PKG="$DIR/dist/package-linux"

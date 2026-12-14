@@ -8,12 +8,13 @@ use tokio::time::sleep;
 
 use yummy_core::{
     Anime, EpisodeNumber, ErrorCode, Job, JobError, JobEvent, JobId, JobSpec, JobState, JobUpdate,
-    Quality, Stage, WaitReason,
+    ProgressInfo, Quality, Stage, WaitReason,
 };
 
 use super::worker;
-use super::Command;
+use super::{Command, SnapshotData};
 use crate::ports::Adapters;
+use crate::store;
 
 const MAX_RETRIES: u32 = 10;
 /// Network waits are not backoff-limited, but they must not loop forever.
@@ -24,9 +25,20 @@ pub fn spawn(
     download_dir: Arc<RwLock<PathBuf>>,
     parallel: u8,
     events: broadcast::Sender<JobUpdate>,
+    restored: Vec<Job>,
+    store: Option<PathBuf>,
 ) -> mpsc::Sender<Command> {
     let (tx, rx) = mpsc::channel(1024);
-    tokio::spawn(run(adapters, download_dir, parallel, events, tx.clone(), rx));
+    tokio::spawn(run(
+        adapters,
+        download_dir,
+        parallel,
+        events,
+        tx.clone(),
+        rx,
+        restored,
+        store,
+    ));
     tx
 }
 
@@ -37,10 +49,19 @@ async fn run(
     events: broadcast::Sender<JobUpdate>,
     tx: mpsc::Sender<Command>,
     mut rx: mpsc::Receiver<Command>,
+    restored: Vec<Job>,
+    store: Option<PathBuf>,
 ) {
+    let mut jobs = BTreeMap::new();
+    let mut highest = 0;
+    for job in restored {
+        highest = highest.max(job.id.0);
+        jobs.insert(job.id, job);
+    }
+
     let mut manager = Manager {
-        jobs: BTreeMap::new(),
-        next_id: initial_job_id(),
+        jobs,
+        next_id: initial_job_id().max(highest.saturating_add(1)),
         semaphore: Arc::new(Semaphore::new(usize::from(parallel))),
         adapters,
         download_dir,
@@ -48,7 +69,21 @@ async fn run(
         tx,
         probing: BTreeMap::new(),
         next_probe: 0,
+        progress: BTreeMap::new(),
+        store,
+        persist_warned: false,
     };
+    manager.persist();
+
+    let resumed: Vec<Job> = manager
+        .jobs
+        .values()
+        .filter(|job| matches!(job.state, JobState::Queued | JobState::Muxing))
+        .cloned()
+        .collect();
+    for job in resumed {
+        manager.spawn_worker(job);
+    }
 
     while let Some(command) = rx.recv().await {
         manager.handle(command).await;
@@ -67,6 +102,9 @@ struct Manager {
     /// wake a job after a manual retry.
     probing: BTreeMap<JobId, u64>,
     next_probe: u64,
+    progress: BTreeMap<JobId, ProgressInfo>,
+    store: Option<PathBuf>,
+    persist_warned: bool,
 }
 
 impl Manager {
@@ -82,8 +120,11 @@ impl Manager {
                 self.create_batch(anime, dubbing, quality, episodes, reply);
             }
             Command::Snapshot { reply } => {
-                let jobs = self.jobs.values().cloned().collect();
-                let _ = reply.send(jobs);
+                let snapshot = SnapshotData {
+                    jobs: self.jobs.values().cloned().collect(),
+                    progress: self.progress.values().cloned().collect(),
+                };
+                let _ = reply.send(snapshot);
             }
             Command::Event {
                 id,
@@ -100,6 +141,14 @@ impl Manager {
                 segments_done,
                 segments_total,
             } => {
+                let info = ProgressInfo {
+                    id,
+                    done,
+                    speed_bps,
+                    segments_done,
+                    segments_total,
+                };
+                self.progress.insert(id, info);
                 let _ = self.events.send(JobUpdate::Progress {
                     id,
                     done,
@@ -186,6 +235,7 @@ impl Manager {
             self.spawn_worker(job);
         }
 
+        self.persist();
         let _ = reply.send(Ok(ids));
     }
 
@@ -281,6 +331,7 @@ impl Manager {
                 if let Some(reason) = wait_reason {
                     self.schedule(id, reason);
                 }
+                self.persist();
             }
             Err(error) => {
                 let stage = stage_of(&previous);
@@ -294,6 +345,7 @@ impl Manager {
                 };
                 let snapshot = job.clone();
                 self.broadcast(snapshot);
+                self.persist();
             }
         }
     }
@@ -310,7 +362,8 @@ impl Manager {
         let retry_mux = matches!(
             &job.state,
             JobState::Failed { error, .. } if error.stage == Stage::Mux
-        ) && job.resume.is_some();
+        ) && job.resume.is_some()
+            && worker::parts_dir(&job.spec.download_dir, id).exists();
         job.state = if retry_mux {
             JobState::Muxing
         } else {
@@ -324,6 +377,7 @@ impl Manager {
         let snapshot = job.clone();
         self.broadcast(snapshot.clone());
         self.spawn_worker(snapshot);
+        self.persist();
         Ok(())
     }
 
@@ -341,6 +395,7 @@ impl Manager {
                 self.jobs.insert(id, job.clone());
                 self.broadcast(job.clone());
                 self.spawn_worker(job);
+                self.persist();
             }
             Err(error) => {
                 let stage = stage_of(&job.state);
@@ -354,6 +409,7 @@ impl Manager {
                 };
                 self.jobs.insert(id, job.clone());
                 self.broadcast(job);
+                self.persist();
             }
         }
     }
@@ -419,6 +475,21 @@ impl Manager {
 
     fn broadcast(&self, job: Job) {
         let _ = self.events.send(JobUpdate::State { job });
+    }
+
+    fn persist(&mut self) {
+        let Some(path) = self.store.clone() else {
+            return;
+        };
+        match store::save_to(&path, self.jobs.values()) {
+            Ok(()) => self.persist_warned = false,
+            Err(error) => {
+                if !self.persist_warned {
+                    self.persist_warned = true;
+                    tracing::warn!("could not save {}: {error}", path.display());
+                }
+            }
+        }
     }
 
     fn spawn_worker(&self, job: Job) {
@@ -524,6 +595,9 @@ mod tests {
             tx,
             probing: BTreeMap::new(),
             next_probe: 0,
+            progress: BTreeMap::new(),
+            store: None,
+            persist_warned: false,
         }
     }
 
@@ -594,7 +668,11 @@ mod tests {
     #[tokio::test]
     async fn manual_retry_of_mux_failure_goes_to_muxing() {
         let mut manager = manager();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(worker::parts_dir(dir.path(), JobId(1))).unwrap();
+
         let mut job = Job::new(JobId(1), spec());
+        job.spec.download_dir = dir.path().to_path_buf();
         job.state = JobState::Failed {
             error: JobError::new(Stage::Mux, ErrorCode::Io, "locked"),
             retryable: true,
@@ -612,6 +690,7 @@ mod tests {
             error: JobError::new(Stage::Mux, ErrorCode::Io, "locked"),
             retryable: true,
         };
+        job.resume = Some(SegmentCursor::new(3));
         manager.jobs.insert(job.id, job);
 
         assert!(manager.retry(JobId(2)).is_ok());
@@ -619,6 +698,33 @@ mod tests {
             manager.jobs.get(&JobId(2)).unwrap().state,
             JobState::Queued
         ));
+    }
+
+    #[tokio::test]
+    async fn snapshot_carries_progress() {
+        let mut manager = manager();
+        let job = Job::new(JobId(1), spec());
+        manager.jobs.insert(job.id, job);
+
+        manager
+            .handle(Command::Progress {
+                id: JobId(1),
+                done: 42,
+                speed_bps: 7,
+                segments_done: 2,
+                segments_total: 5,
+            })
+            .await;
+
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        manager.handle(Command::Snapshot { reply }).await;
+        let snapshot = receiver.await.unwrap();
+
+        assert_eq!(snapshot.jobs.len(), 1);
+        assert_eq!(snapshot.progress.len(), 1);
+        assert_eq!(snapshot.progress[0].done, 42);
+        assert_eq!(snapshot.progress[0].segments_done, 2);
+        assert_eq!(snapshot.progress[0].segments_total, 5);
     }
 
     #[tokio::test]

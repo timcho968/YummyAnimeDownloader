@@ -3,6 +3,7 @@ mod api;
 mod jobs;
 mod ports;
 mod settings;
+mod store;
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -46,17 +47,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         probe: Arc::new(HttpProbe::new()),
     });
 
-    let (events, _) = broadcast::channel(1024);
-    let manager = jobs::spawn(adapters, download_dir.clone(), PARALLEL, events.clone());
-
-    let state = api::AppState {
-        manager,
-        catalog,
-        events,
-        download_dir: download_dir.clone(),
-    };
-    let app = api::router(state);
-
     let url = format!("http://127.0.0.1:{PORT}");
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", PORT)).await {
         Ok(listener) => listener,
@@ -71,12 +61,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => return Err(error.into()),
     };
 
-    let parts = current_dir.join(".parts");
-    if parts.exists()
-        && let Err(error) = std::fs::remove_dir_all(&parts)
-    {
-        tracing::warn!("could not clean {}: {error}", parts.display());
-    }
+    // Only the instance that owns the port may touch the job store and parts.
+    let restored = store::load();
+    store::clean_parts(&current_dir, &restored);
+
+    let (events, _) = broadcast::channel(1024);
+    let manager = jobs::spawn(
+        adapters,
+        download_dir.clone(),
+        PARALLEL,
+        events.clone(),
+        restored,
+        Some(store::store_path()),
+    );
+
+    let state = api::AppState {
+        manager,
+        catalog,
+        events,
+        download_dir: download_dir.clone(),
+    };
+    let app = api::router(state);
 
     tracing::info!("YummyAnime Downloader: {url}");
     tracing::info!("Download directory: {}", current_dir.display());
@@ -98,14 +103,20 @@ async fn existing_instance(url: &str) -> bool {
     else {
         return false;
     };
-    match client.get(format!("{url}/api/settings")).send().await {
-        Ok(response) if response.status().is_success() => response
-            .json::<serde_json::Value>()
-            .await
-            .map(|value| value.get("download_dir").is_some())
-            .unwrap_or(false),
-        _ => false,
+    // The first instance may still be cleaning up and not serving yet.
+    for _ in 0..10 {
+        match client.get(format!("{url}/api/settings")).send().await {
+            Ok(response) if response.status().is_success() => {
+                return response
+                    .json::<serde_json::Value>()
+                    .await
+                    .map(|value| value.get("download_dir").is_some())
+                    .unwrap_or(false);
+            }
+            _ => tokio::time::sleep(Duration::from_millis(300)).await,
+        }
     }
+    false
 }
 
 fn init_tracing() {

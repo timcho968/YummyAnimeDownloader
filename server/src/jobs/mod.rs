@@ -1,13 +1,20 @@
 use tokio::sync::oneshot;
 
 use yummy_core::{
-    Anime, EpisodeNumber, Job, JobEvent, JobId, Quality, SegmentCursor, StreamSet,
+    Anime, EpisodeNumber, Job, JobEvent, JobId, ProgressInfo, Quality, SegmentCursor, StreamSet,
 };
 
 pub mod manager;
 pub mod worker;
 
 pub use manager::spawn;
+
+/// Everything the UI needs on connect: durable job states and the last known
+/// progress of each one.
+pub struct SnapshotData {
+    pub jobs: Vec<Job>,
+    pub progress: Vec<ProgressInfo>,
+}
 
 /// Every mutation of a job goes through this channel, so there is exactly one
 /// owner of the job table.
@@ -20,7 +27,7 @@ pub enum Command {
         reply: oneshot::Sender<Result<Vec<JobId>, String>>,
     },
     Snapshot {
-        reply: oneshot::Sender<Vec<Job>>,
+        reply: oneshot::Sender<SnapshotData>,
     },
     Event {
         id: JobId,

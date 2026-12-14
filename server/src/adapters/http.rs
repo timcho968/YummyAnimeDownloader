@@ -59,7 +59,7 @@ impl DownloaderPort for HttpDownloader {
         };
 
         let status = playlist.status();
-        if matches!(status.as_u16(), 403 | 404) {
+        if matches!(status.as_u16(), 403 | 404 | 410) {
             return Err(DownloadFailure {
                 error: DownloadError::LinksExpired,
                 resume: request.resume.unwrap_or_else(|| SegmentCursor::new(0)),
@@ -94,14 +94,18 @@ impl DownloaderPort for HttpDownloader {
         };
 
         let total = segments.len() as u32;
-        let mut cursor = match request.resume {
-            Some(cursor) if cursor.total() == total => cursor,
+        let saved = read_cursor(&request.parts_dir).await;
+        // The on-disk cursor is newer than the manager's copy: it is written
+        // after every finished segment, so a restart can resume from it.
+        let mut cursor = match (saved, request.resume) {
+            (Some(saved), _) if saved.total() == total => saved,
+            (_, Some(resume)) if resume.total() == total => resume,
             _ => SegmentCursor::new(total),
         };
 
         if let Err(error) = tokio::fs::create_dir_all(&request.parts_dir).await {
             return Err(DownloadFailure {
-                error: DownloadError::Io(error.to_string()),
+                error: io_error(error),
                 resume: cursor,
             });
         }
@@ -149,6 +153,7 @@ impl DownloaderPort for HttpDownloader {
             match result {
                 Ok(size) => {
                     cursor.mark(index);
+                    write_cursor(&request.parts_dir, &cursor).await;
                     downloaded += size;
                     let now = Instant::now();
                     if now.duration_since(last_report) >= Duration::from_millis(400) {
@@ -202,7 +207,7 @@ async fn download_segment(
         .map_err(|error| DownloadError::Network(error.to_string()))?;
 
     let status = response.status();
-    if matches!(status.as_u16(), 403 | 404) {
+    if matches!(status.as_u16(), 403 | 404 | 410) {
         return Err(DownloadError::LinksExpired);
     }
     if !status.is_success() {
@@ -238,12 +243,39 @@ async fn download_segment(
             .unwrap_or("segment.ts")
     ));
     if let Err(error) = tokio::fs::write(&temp, &data).await {
-        return Err(DownloadError::Io(error.to_string()));
+        return Err(io_error(error));
     }
     if let Err(error) = tokio::fs::rename(&temp, path).await {
-        return Err(DownloadError::Io(error.to_string()));
+        return Err(io_error(error));
     }
     Ok(data.len() as u64)
+}
+
+fn io_error(error: std::io::Error) -> DownloadError {
+    DownloadError::Io {
+        kind: error.kind(),
+        message: error.to_string(),
+    }
+}
+
+const CURSOR_FILE: &str = "cursor.json";
+
+async fn read_cursor(dir: &Path) -> Option<SegmentCursor> {
+    let text = tokio::fs::read_to_string(dir.join(CURSOR_FILE))
+        .await
+        .ok()?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+async fn write_cursor(dir: &Path, cursor: &SegmentCursor) {
+    let Ok(json) = serde_json::to_vec(cursor) else {
+        return;
+    };
+    let temp = dir.join("cursor.json.tmp");
+    if tokio::fs::write(&temp, json).await.is_err() {
+        return;
+    }
+    let _ = tokio::fs::rename(&temp, dir.join(CURSOR_FILE)).await;
 }
 
 /// Sizes of already written segments, keyed by index.
@@ -483,6 +515,116 @@ mod resume_tests {
             let size = std::fs::metadata(path).expect("segment must exist").len();
             assert_eq!(size, 32, "segment {index} must be re-downloaded");
         }
+    }
+
+    #[tokio::test]
+    async fn resumes_from_the_cursor_file_without_a_manager_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+
+        let mut playlist = String::from("#EXTM3U\n");
+        for index in 0..4 {
+            playlist.push_str(&format!("#EXTINF:1,\n{}/seg/{index}.ts\n", server.uri()));
+        }
+        playlist.push_str("#EXT-X-ENDLIST\n");
+        Mock::given(method("GET"))
+            .and(path("/playlist.m3u8"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(playlist))
+            .mount(&server)
+            .await;
+        // Segments 0 and 1 are already on disk: requesting them would 404.
+        for index in [2, 3] {
+            Mock::given(method("GET"))
+                .and(path(format!("/seg/{index}.ts")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 32]))
+                .mount(&server)
+                .await;
+        }
+        std::fs::write(dir.path().join("seg-00000.ts"), vec![7u8; 32]).unwrap();
+        std::fs::write(dir.path().join("seg-00001.ts"), vec![7u8; 32]).unwrap();
+        let mut cursor = SegmentCursor::new(4);
+        cursor.mark(0);
+        cursor.mark(1);
+        write_cursor(dir.path(), &cursor).await;
+
+        let downloader = HttpDownloader::new(1);
+        let outcome = downloader
+            .download(
+                DownloadRequest {
+                    stream: &stream(&server),
+                    parts_dir: dir.path().to_path_buf(),
+                    resume: None,
+                },
+                &NoProgress,
+            )
+            .await
+            .expect("cursor file must be used");
+
+        assert!(outcome.is_complete());
+        for index in 0..4 {
+            assert!(dir.path().join(format!("seg-{index:05}.ts")).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn gone_playlist_means_expired_links() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/playlist.m3u8"))
+            .respond_with(ResponseTemplate::new(410))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let downloader = HttpDownloader::new(1);
+        let failure = downloader
+            .download(
+                DownloadRequest {
+                    stream: &stream(&server),
+                    parts_dir: dir.path().to_path_buf(),
+                    resume: None,
+                },
+                &NoProgress,
+            )
+            .await
+            .expect_err("410 must be treated as expired links");
+
+        assert!(matches!(failure.error, DownloadError::LinksExpired));
+    }
+
+    #[tokio::test]
+    async fn gone_segment_means_expired_links() {
+        let server = MockServer::start().await;
+        let playlist = format!(
+            "#EXTM3U\n#EXTINF:1,\n{}/seg/0.ts\n#EXT-X-ENDLIST\n",
+            server.uri()
+        );
+        Mock::given(method("GET"))
+            .and(path("/playlist.m3u8"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(playlist))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/seg/0.ts"))
+            .respond_with(ResponseTemplate::new(410))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let downloader = HttpDownloader::new(1);
+        let failure = downloader
+            .download(
+                DownloadRequest {
+                    stream: &stream(&server),
+                    parts_dir: dir.path().to_path_buf(),
+                    resume: None,
+                },
+                &NoProgress,
+            )
+            .await
+            .expect_err("410 must be treated as expired links");
+
+        assert!(matches!(failure.error, DownloadError::LinksExpired));
     }
 
     #[tokio::test]
