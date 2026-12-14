@@ -24,26 +24,12 @@ impl StreamSet {
         Ok(Self(streams))
     }
 
-    pub fn lowest(&self) -> &Stream {
-        &self.0[self.0.len() - 1]
-    }
-
     pub fn get(&self, quality: Quality) -> Option<&Stream> {
         self.0.iter().find(|stream| stream.quality == quality)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Stream> {
         self.0.iter()
-    }
-
-    /// Exact quality, otherwise the best one below it, otherwise the lowest available.
-    pub fn choose(&self, asked: Quality) -> Selection {
-        let actual = self
-            .get(asked)
-            .or_else(|| self.iter().find(|stream| stream.quality < asked))
-            .unwrap_or_else(|| self.lowest())
-            .quality;
-        Selection { asked, actual }
     }
 }
 
@@ -82,10 +68,11 @@ mod tests {
     }
 
     #[test]
-    fn chooses_exact_below_or_lowest() {
+    fn gets_exact_quality_only() {
         let set = StreamSet::new(vec![stream(360), stream(480), stream(720)]).unwrap();
-        assert_eq!(set.choose(Quality::P480).actual, Quality::P480);
-        assert_eq!(set.choose(Quality::P1080).actual, Quality::P720);
-        assert_eq!(set.choose(Quality::new(500).unwrap()).actual, Quality::P480);
+        assert!(set.get(Quality::P480).is_some());
+        assert!(set.get(Quality::P720).is_some());
+        assert!(set.get(Quality::P1080).is_none());
+        assert!(set.get(Quality::new(500).unwrap()).is_none());
     }
 }

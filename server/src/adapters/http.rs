@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -105,7 +106,18 @@ impl DownloaderPort for HttpDownloader {
             });
         }
 
-        let mut downloaded = existing_bytes(&request.parts_dir, &cursor).await;
+        // The cursor lives only in memory; a segment file can disappear or be
+        // truncated by an antivirus/disk issue. Never trust it blindly.
+        let sizes = segment_sizes(&request.parts_dir).await;
+        for index in 0..cursor.total() {
+            if cursor.is_done(index) && !sizes.get(&index).is_some_and(|size| *size > 0) {
+                cursor.unmark(index);
+            }
+        }
+        let mut downloaded: u64 = (0..cursor.total())
+            .filter(|index| cursor.is_done(*index))
+            .filter_map(|index| sizes.get(&index).copied())
+            .sum();
         let missing = cursor.missing();
         progress.update(ProgressEvent {
             done: downloaded,
@@ -130,7 +142,6 @@ impl DownloaderPort for HttpDownloader {
         }))
         .buffer_unordered(self.concurrency);
 
-        let started = Instant::now();
         let mut last_bytes = downloaded;
         let mut last_report = Instant::now();
 
@@ -141,7 +152,7 @@ impl DownloaderPort for HttpDownloader {
                     downloaded += size;
                     let now = Instant::now();
                     if now.duration_since(last_report) >= Duration::from_millis(400) {
-                        let elapsed = now.duration_since(started).as_secs_f64();
+                        let elapsed = now.duration_since(last_report).as_secs_f64();
                         let speed = if elapsed > 0.0 {
                             ((downloaded - last_bytes) as f64 / elapsed) as u64
                         } else {
@@ -198,12 +209,26 @@ async fn download_segment(
         return Err(DownloadError::Http(status.as_u16()));
     }
 
+    let expected = response.content_length();
+    let encoded = response
+        .headers()
+        .contains_key(reqwest::header::CONTENT_ENCODING);
     let data = response
         .bytes()
         .await
         .map_err(|error| DownloadError::Network(error.to_string()))?;
     if data.is_empty() {
         return Err(DownloadError::Incomplete("пустой сегмент".to_owned()));
+    }
+    if !encoded
+        && let Some(expected) = expected
+        && data.len() as u64 != expected
+    {
+        return Err(DownloadError::Incomplete(format!(
+            "получено {} из {} байт",
+            data.len(),
+            expected
+        )));
     }
 
     let temp = path.with_file_name(format!(
@@ -221,18 +246,27 @@ async fn download_segment(
     Ok(data.len() as u64)
 }
 
-async fn existing_bytes(dir: &Path, cursor: &SegmentCursor) -> u64 {
-    let mut total = 0u64;
-    for index in 0..cursor.total() {
-        if !cursor.is_done(index) {
+/// Sizes of already written segments, keyed by index.
+async fn segment_sizes(dir: &Path) -> HashMap<u32, u64> {
+    let mut sizes = HashMap::new();
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return sizes;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(index) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("seg-"))
+            .and_then(|name| name.strip_suffix(".ts"))
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
             continue;
-        }
-        let path = dir.join(format!("seg-{index:05}.ts"));
-        if let Ok(metadata) = tokio::fs::metadata(path).await {
-            total += metadata.len();
+        };
+        if let Ok(metadata) = entry.metadata().await {
+            sizes.insert(index, metadata.len());
         }
     }
-    total
+    sizes
 }
 
 fn header_map(stream: &Stream) -> HeaderMap {
@@ -413,5 +447,77 @@ mod resume_tests {
         for index in 0..4 {
             assert!(dir.path().join(format!("seg-{index:05}.ts")).exists());
         }
+    }
+
+    #[tokio::test]
+    async fn resumes_missing_segments_instead_of_trusting_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        mount(&server, None).await;
+
+        let mut cursor = SegmentCursor::new(4);
+        for index in 0..4 {
+            cursor.mark(index);
+        }
+        std::fs::write(dir.path().join("seg-00000.ts"), vec![7u8; 32]).unwrap();
+        // seg-1 is missing and seg-2 is empty: both must be downloaded again.
+        std::fs::write(dir.path().join("seg-00002.ts"), Vec::<u8>::new()).unwrap();
+        std::fs::write(dir.path().join("seg-00003.ts"), vec![7u8; 32]).unwrap();
+
+        let downloader = HttpDownloader::new(1);
+        let outcome = downloader
+            .download(
+                DownloadRequest {
+                    stream: &stream(&server),
+                    parts_dir: dir.path().to_path_buf(),
+                    resume: Some(cursor),
+                },
+                &NoProgress,
+            )
+            .await
+            .expect("resume completes");
+
+        assert!(outcome.is_complete());
+        for index in 0..4 {
+            let path = dir.path().join(format!("seg-{index:05}.ts"));
+            let size = std::fs::metadata(path).expect("segment must exist").len();
+            assert_eq!(size, 32, "segment {index} must be re-downloaded");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_segment() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = socket.write_all(&[0u8; 32]).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = Url::parse(&format!("http://{address}/seg.ts")).unwrap();
+        let path = dir.path().join("seg.ts");
+        let error = download_segment(
+            &reqwest::Client::new(),
+            &url,
+            &reqwest::header::HeaderMap::new(),
+            &path,
+        )
+        .await
+        .expect_err("truncated body must be rejected");
+
+        assert!(matches!(
+            error,
+            DownloadError::Incomplete(_) | DownloadError::Network(_)
+        ));
+        assert!(!path.exists());
     }
 }

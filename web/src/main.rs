@@ -44,6 +44,7 @@ fn App() -> impl IntoView {
     let download_dir = RwSignal::new(String::new());
     let settings_status = RwSignal::new(String::new());
     let settings_error = RwSignal::new(false);
+    let creating = RwSignal::new(false);
 
     spawn_local(async move {
         if let Ok(dir) = fetch_settings().await {
@@ -64,7 +65,9 @@ fn App() -> impl IntoView {
                 Ok(anime_value) => {
                     let first_dubbing = anime_value
                         .dubbings
-                        .first()
+                        .iter()
+                        .find(|dubbing| dubbing.available > 0)
+                        .or_else(|| anime_value.dubbings.first())
                         .map(|dubbing| dubbing.name.clone())
                         .unwrap_or_default();
                     dubbing.set(first_dubbing);
@@ -133,6 +136,9 @@ fn App() -> impl IntoView {
     };
 
     let start_download = move |_| {
+        if creating.get() {
+            return;
+        }
         let Some(anime_value) = anime.get() else {
             return;
         };
@@ -142,33 +148,19 @@ fn App() -> impl IntoView {
             status.set("Выберите хотя бы одну серию".to_owned());
             return;
         }
-        let payload = serde_json::json!({
-            "anime_url": anime_value.slug.to_string(),
-            "dubbing": dubbing.get(),
-            "quality": quality.get(),
-            "episodes": episodes,
-        });
+        let slug = anime_value.slug.to_string();
+        let current_dubbing = dubbing.get();
+        let current_quality = quality.get();
 
+        creating.set(true);
         spawn_local(async move {
-            let request = match Request::post("/api/jobs").json(&payload) {
-                Ok(request) => request,
-                Err(error) => {
-                    status_error.set(true);
-                    status.set(format!("Ошибка: {error}"));
-                    return;
-                }
-            };
-            match request.send().await {
-                Ok(response) if response.ok() => {
+            let result =
+                create_jobs(&slug, &current_dubbing, current_quality, episodes).await;
+            creating.set(false);
+            match result {
+                Ok(count) => {
                     status_error.set(false);
-                    match response.json::<CreateResponse>().await {
-                        Ok(created) => status.set(format!("В очереди: {}", created.ids.len())),
-                        Err(_) => status.set("Задачи созданы".to_owned()),
-                    }
-                }
-                Ok(response) => {
-                    status_error.set(true);
-                    status.set(format!("Ошибка: {}", http_error(response).await));
+                    status.set(format!("В очереди: {count}"));
                 }
                 Err(error) => {
                     status_error.set(true);
@@ -319,9 +311,35 @@ fn App() -> impl IntoView {
                     JobState::Completed { output, .. } => {
                         Some(view! { <span class="job-output">{output.clone()}</span> }.into_any())
                     }
-                    JobState::Failed { error, .. } => Some(
-                        view! { <span class="job-error">{error.message.clone()}</span> }.into_any(),
-                    ),
+                    JobState::Failed { error, retryable } => {
+                        let job_id = job.id;
+                        let retry = *retryable;
+                        Some(
+                            view! {
+                                <div class="job-actions">
+                                    <span class="job-error">{error.message.clone()}</span>
+                                    {retry.then(|| {
+                                        view! {
+                                            <button
+                                                class="job-retry"
+                                                on:click=move |_| {
+                                                    spawn_local(async move {
+                                                        if let Err(error) = retry_job(job_id).await {
+                                                            status_error.set(true);
+                                                            status.set(format!("Ошибка: {error}"));
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                "Повторить"
+                                            </button>
+                                        }
+                                    })}
+                                </div>
+                            }
+                            .into_any(),
+                        )
+                    }
                     _ => None,
                 };
 
@@ -329,7 +347,12 @@ fn App() -> impl IntoView {
                     <div class="progress-item">
                         <div class="progress-info">
                             <span class="job-title">
-                                {format!("{} — EP{}", job.spec.anime_title, job.spec.episode.get())}
+                                {format!(
+                                    "{} — EP{} • {}",
+                                    job.spec.anime_title,
+                                    job.spec.episode.get(),
+                                    job.spec.quality
+                                )}
                             </span>
                             <span class=label_class>{label}</span>
                         </div>
@@ -360,7 +383,7 @@ fn App() -> impl IntoView {
                     <label>"Папка загрузок:"</label>
                     <input
                         type="text"
-                        placeholder="D:\\Anime"
+                        placeholder="D:\\Anime или /home/user/Anime"
                         prop:value=move || download_dir.get()
                         on:input=move |event| download_dir.set(event_target_value(&event))
                     />
@@ -467,7 +490,11 @@ fn App() -> impl IntoView {
                         <div class="batch-controls">
                             <button on:click=select_all>"Выбрать все"</button>
                             <button on:click=deselect_all>"Снять все"</button>
-                            <button class="download-btn" on:click=start_download>
+                            <button
+                                class="download-btn"
+                                disabled=move || creating.get()
+                                on:click=start_download
+                            >
                                 "Скачать выбранные"
                             </button>
                         </div>
@@ -504,7 +531,7 @@ fn state_text(state: &JobState) -> (String, &'static str) {
         JobState::Downloading => ("Скачивание...".to_owned(), "job-meta"),
         JobState::Muxing => ("Склейка...".to_owned(), "job-meta"),
         JobState::Completed { .. } => ("Готово".to_owned(), "status success"),
-        JobState::Failed { error, .. } => (format!("Ошибка: {}", error.message), "job-error"),
+        JobState::Failed { .. } => ("Ошибка".to_owned(), "job-error"),
     }
 }
 
@@ -554,6 +581,43 @@ async fn fetch_jobs() -> Result<Vec<Job>, String> {
 #[derive(Debug, Deserialize)]
 struct SettingsResponse {
     download_dir: String,
+}
+
+async fn create_jobs(
+    anime_url: &str,
+    dubbing: &str,
+    quality: u16,
+    episodes: Vec<u16>,
+) -> Result<usize, String> {
+    let requested = episodes.len();
+    let payload = serde_json::json!({
+        "anime_url": anime_url,
+        "dubbing": dubbing,
+        "quality": quality,
+        "episodes": episodes,
+    });
+    let request = Request::post("/api/jobs")
+        .json(&payload)
+        .map_err(|error| error.to_string())?;
+    let response = request.send().await.map_err(|error| error.to_string())?;
+    if !response.ok() {
+        return Err(http_error(response).await);
+    }
+    match response.json::<CreateResponse>().await {
+        Ok(created) => Ok(created.ids.len()),
+        Err(_) => Ok(requested),
+    }
+}
+
+async fn retry_job(id: JobId) -> Result<(), String> {
+    let response = Request::post(&format!("/api/jobs/{}/retry", id.0))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.ok() {
+        return Err(http_error(response).await);
+    }
+    Ok(())
 }
 
 async fn fetch_settings() -> Result<String, String> {
@@ -629,7 +693,6 @@ async fn websocket_loop(
                 match update {
                     JobUpdate::Snapshot { jobs: mut list } => {
                         list.sort_by_key(|job| job.id.0);
-                        progress.set(HashMap::new());
                         jobs.set(list);
                     }
                     JobUpdate::State { job } => {

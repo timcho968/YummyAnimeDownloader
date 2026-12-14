@@ -8,6 +8,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tokio::sync::broadcast;
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::prelude::*;
 
 use adapters::http::HttpDownloader;
@@ -27,10 +30,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .read()
         .map_err(|_| std::io::Error::other("settings lock poisoned"))?
         .clone();
-    std::fs::create_dir_all(&current_dir)?;
-    let parts = current_dir.join(".parts");
-    if parts.exists() {
-        std::fs::remove_dir_all(&parts)?;
+    if let Err(error) = std::fs::create_dir_all(&current_dir) {
+        // Keep the UI reachable: the user can still change the folder in settings.
+        tracing::warn!(
+            "download directory {} is not available: {error}",
+            current_dir.display()
+        );
     }
 
     let catalog = Arc::new(YaniCatalog::new());
@@ -66,6 +71,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => return Err(error.into()),
     };
 
+    let parts = current_dir.join(".parts");
+    if parts.exists()
+        && let Err(error) = std::fs::remove_dir_all(&parts)
+    {
+        tracing::warn!("could not clean {}: {error}", parts.display());
+    }
+
     tracing::info!("YummyAnime Downloader: {url}");
     tracing::info!("Download directory: {}", current_dir.display());
     if let Err(error) = open::that(&url) {
@@ -99,19 +111,41 @@ async fn existing_instance(url: &str) -> bool {
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let file = tracing_appender::rolling::daily("logs", "app.log");
-    let (file, guard) = tracing_appender::non_blocking(file);
-    Box::leak(Box::new(guard));
+    let (writer, guard) = log_writer();
+    if let Some(guard) = guard {
+        Box::leak(Box::new(guard));
+    }
 
     tracing_subscriber::registry()
         .with(filter)
         .with(tracing_subscriber::fmt::layer())
         .with(
             tracing_subscriber::fmt::layer()
-                .with_writer(file)
+                .with_writer(writer)
                 .with_ansi(false),
         )
         .init();
+}
+
+/// File logging is best-effort: a read-only install directory must not stop
+/// the app. Try the exe directory, then the temp directory, then stderr.
+fn log_writer() -> (BoxMakeWriter, Option<WorkerGuard>) {
+    for directory in [
+        settings::exe_dir().join("logs"),
+        std::env::temp_dir().join("yummy-logs"),
+    ] {
+        if let Ok(appender) = RollingFileAppender::builder()
+            .rotation(Rotation::DAILY)
+            .filename_prefix("app.log")
+            .build(&directory)
+        {
+            let (writer, guard) = tracing_appender::non_blocking(appender);
+            return (BoxMakeWriter::new(writer), Some(guard));
+        }
+    }
+
+    eprintln!("file logging is unavailable, using stderr");
+    (BoxMakeWriter::new(std::io::stderr), None)
 }
 
 async fn shutdown() {

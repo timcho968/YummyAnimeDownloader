@@ -38,5 +38,12 @@ pub enum Command {
     Wake {
         id: JobId,
     },
-    NetworkUp,
+    Retry {
+        id: JobId,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    NetworkUp {
+        id: JobId,
+        token: u64,
+    },
 }

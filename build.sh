@@ -6,6 +6,7 @@ cd "$DIR/web"
 trunk build --release
 
 cd "$DIR"
+cargo clean -p yummy-server
 cargo build --release -p yummy-server
 
 BIN="$DIR/target/release/yummy"

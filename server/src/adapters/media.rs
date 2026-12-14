@@ -12,7 +12,7 @@ use transmux::mux_stage::{MuxInput, MuxOutput};
 use transmux::plan_pass::PlanPass;
 use transmux::progressive::ProgressiveMuxStage;
 use transmux::{DemuxEvent, StreamingTsDemux, TrackSpec, TsDemuxLimits};
-use yummy_core::Bytes;
+use yummy_core::{Bytes, JobId};
 
 use crate::ports::{MediaPort, MuxError, MuxRequest};
 
@@ -30,7 +30,7 @@ impl MediaPort for TransmuxMuxer {
 }
 
 fn mux_blocking(request: &MuxRequest) -> Result<Bytes, MuxError> {
-    let specs = discover_tracks(&request.segments_dir)?;
+    let specs = discover_tracks(&request.segments_dir, request.total_segments)?;
     if specs.is_empty() {
         return Err(MuxError::Corrupt("в сегментах нет дорожек".to_owned()));
     }
@@ -46,7 +46,7 @@ fn mux_blocking(request: &MuxRequest) -> Result<Bytes, MuxError> {
             .map_err(mux_error)?;
     }
     let mut plan_error = None;
-    feed_dir(&request.segments_dir, |event| {
+    feed_dir(&request.segments_dir, request.total_segments, |event| {
         if plan_error.is_some() {
             return;
         }
@@ -80,7 +80,7 @@ fn mux_blocking(request: &MuxRequest) -> Result<Bytes, MuxError> {
     if let Some(parent) = request.output.parent() {
         std::fs::create_dir_all(parent).map_err(io_error)?;
     }
-    let temp = request.output.with_extension("mp4.part");
+    let temp = temp_path(&request.output, request.job_id);
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -91,7 +91,7 @@ fn mux_blocking(request: &MuxRequest) -> Result<Bytes, MuxError> {
 
     let mut end = 0u64;
     let mut mux_error_slot = None;
-    feed_dir(&request.segments_dir, |event| {
+    let feed_result = feed_dir(&request.segments_dir, request.total_segments, |event| {
         if mux_error_slot.is_some() {
             return;
         }
@@ -106,7 +106,11 @@ fn mux_blocking(request: &MuxRequest) -> Result<Bytes, MuxError> {
         if let Err(error) = drain(&mut stage, &mut file, &mut end) {
             mux_error_slot = Some(error);
         }
-    })?;
+    });
+    if let Err(error) = feed_result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
     if let Some(error) = mux_error_slot {
         let _ = std::fs::remove_file(&temp);
         return Err(error);
@@ -134,9 +138,15 @@ fn mux_blocking(request: &MuxRequest) -> Result<Bytes, MuxError> {
     Ok(Bytes(end))
 }
 
-fn discover_tracks(dir: &Path) -> Result<Vec<TrackSpec>, MuxError> {
+/// Temp name is per job: two jobs may resolve to the same output path (same
+/// title/dubbing/episode), and they must never write the same temp file.
+fn temp_path(output: &Path, id: JobId) -> PathBuf {
+    output.with_extension(format!("{id}.mp4.part"))
+}
+
+fn discover_tracks(dir: &Path, total_segments: Option<u32>) -> Result<Vec<TrackSpec>, MuxError> {
     let mut specs: Vec<TrackSpec> = Vec::new();
-    feed_dir(dir, |event| match event {
+    feed_dir(dir, total_segments, |event| match event {
         DemuxEvent::TrackAdded(spec) => specs.push(spec),
         DemuxEvent::TrackUpdated(spec) => {
             if let Some(known) = specs
@@ -153,23 +163,44 @@ fn discover_tracks(dir: &Path) -> Result<Vec<TrackSpec>, MuxError> {
 
 fn feed_dir(
     dir: &Path,
+    total_segments: Option<u32>,
     mut on_event: impl FnMut(DemuxEvent),
 ) -> Result<(), MuxError> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut files: Vec<(u32, PathBuf)> = std::fs::read_dir(dir)
         .map_err(io_error)?
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "ts"))
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            let index = name
+                .strip_prefix("seg-")?
+                .strip_suffix(".ts")?
+                .parse::<u32>()
+                .ok()?;
+            if total_segments.is_some_and(|total| index >= total) {
+                return None;
+            }
+            Some((index, path))
+        })
         .collect();
-    files.sort();
+    files.sort_by_key(|(index, _)| *index);
 
     if files.is_empty() {
         return Err(MuxError::Corrupt("нет .ts сегментов".to_owned()));
     }
+    if let Some(total) = total_segments
+        && files.len() != total as usize
+    {
+        return Err(MuxError::Corrupt(format!(
+            "сегментов: {} из {}",
+            files.len(),
+            total
+        )));
+    }
 
     let mut demux = StreamingTsDemux::new(TsDemuxLimits::for_profile(Profile::Server));
     let mut buffer = vec![0u8; 64 * 1024];
-    for path in files {
+    for (_, path) in files {
         let mut file = File::open(&path).map_err(io_error)?;
         loop {
             let read = file.read(&mut buffer).map_err(io_error)?;
@@ -248,8 +279,10 @@ mod tests {
         let output = temp.path().join("episode.mp4");
 
         let bytes = mux_blocking(&MuxRequest {
+            job_id: JobId(1),
             segments_dir,
             output: output.clone(),
+            total_segments: Some(3),
         })
         .expect("mux must succeed");
         assert!(bytes.get() > 100_000);
@@ -267,5 +300,65 @@ mod tests {
         assert_eq!(video.sample_count(), 432);
         let duration = video.duration().as_secs_f64();
         assert!((duration - 18.0).abs() < 1.0, "duration was {duration}");
+    }
+
+    #[test]
+    fn temp_files_are_unique_per_job() {
+        let output = Path::new("/tmp/episode.mp4");
+        let first = temp_path(output, JobId(1));
+        let second = temp_path(output, JobId(2));
+        assert_ne!(first, second);
+        assert_eq!(first, Path::new("/tmp/episode.1.mp4.part"));
+        assert_eq!(second, Path::new("/tmp/episode.2.mp4.part"));
+    }
+
+    #[test]
+    fn ignores_segments_beyond_expected_total() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ts");
+        let temp = tempfile::tempdir().unwrap();
+        for index in 0..3 {
+            std::fs::copy(
+                source.join(format!("seg-{index:05}.ts")),
+                temp.path().join(format!("seg-{index:05}.ts")),
+            )
+            .unwrap();
+        }
+        std::fs::copy(
+            source.join("seg-00000.ts"),
+            temp.path().join("seg-00003.ts"),
+        )
+        .unwrap();
+
+        let output = temp.path().join("episode.mp4");
+        let bytes = mux_blocking(&MuxRequest {
+            job_id: JobId(1),
+            segments_dir: temp.path().to_path_buf(),
+            output: output.clone(),
+            total_segments: Some(3),
+        })
+        .expect("stale segment must be ignored");
+        assert!(bytes.get() > 100_000);
+        assert!(output.exists());
+    }
+
+    #[test]
+    fn rejects_missing_segments() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ts");
+        let temp = tempfile::tempdir().unwrap();
+        for index in 0..2 {
+            std::fs::copy(
+                source.join(format!("seg-{index:05}.ts")),
+                temp.path().join(format!("seg-{index:05}.ts")),
+            )
+            .unwrap();
+        }
+
+        let result = mux_blocking(&MuxRequest {
+            job_id: JobId(1),
+            segments_dir: temp.path().to_path_buf(),
+            output: temp.path().join("episode.mp4"),
+            total_segments: Some(3),
+        });
+        assert!(result.is_err());
     }
 }

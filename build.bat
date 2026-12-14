@@ -11,6 +11,14 @@ if errorlevel 1 (
 )
 popd
 
+echo Cleaning old server build...
+call "%ROOT%dev.bat" cargo clean -p yummy-server
+if errorlevel 1 (
+    echo [ERROR] Could not clean old server build. Close yummy.exe and try again.
+    pause
+    exit /b 1
+)
+
 call "%ROOT%dev.bat" cargo build --release -p yummy-server
 if errorlevel 1 (
     echo [ERROR] backend build failed

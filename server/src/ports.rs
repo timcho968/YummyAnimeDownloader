@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use url::Url;
-use yummy_core::{Anime, Bytes, SegmentCursor, Slug, Stream, StreamSet};
+use yummy_core::{Anime, Bytes, JobId, SegmentCursor, Slug, Stream, StreamSet};
 
 #[async_trait]
 pub trait CatalogPort: Send + Sync {
@@ -55,13 +55,15 @@ pub trait MediaPort: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct MuxRequest {
+    pub job_id: JobId,
     pub segments_dir: PathBuf,
     pub output: PathBuf,
+    pub total_segments: Option<u32>,
 }
 
 #[async_trait]
 pub trait ProbePort: Send + Sync {
-    async fn online(&self) -> bool;
+    async fn online(&self, url: &str, headers: &[(String, String)]) -> bool;
 }
 
 pub struct Adapters {

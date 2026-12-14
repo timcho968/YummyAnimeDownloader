@@ -4,8 +4,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use yummy_core::{
-    ErrorCode, Job, JobError, JobEvent, JobId, JobSpec, JobState, SafeRelPath,
-    SegmentCursor, Stage, StreamSet, WaitReason, sanitize_component,
+    ErrorCode, Job, JobError, JobEvent, JobId, JobSpec, JobState, SafeRelPath, SegmentCursor,
+    Selection, Stage, StreamSet, WaitReason, sanitize_component,
 };
 
 use super::Command;
@@ -38,7 +38,36 @@ pub async fn run(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
 async fn resolve(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
     match adapters.resolver.resolve(&job.spec.iframe).await {
         Ok(streams) => {
-            let selection = streams.choose(job.spec.quality);
+            let Some(stream) = streams.get(job.spec.quality) else {
+                let available = streams
+                    .iter()
+                    .map(|stream| stream.quality.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = emit(
+                    &tx,
+                    job.id,
+                    JobEvent::Fail {
+                        error: JobError::new(
+                            Stage::Resolve,
+                            ErrorCode::Unsupported,
+                            format!(
+                                "качество {} недоступно (есть: {available})",
+                                job.spec.quality
+                            ),
+                        ),
+                        retryable: false,
+                    },
+                    None,
+                    None,
+                )
+                .await;
+                return;
+            };
+            let selection = Selection {
+                asked: job.spec.quality,
+                actual: stream.quality,
+            };
             if !emit(
                 &tx,
                 job.id,
@@ -69,7 +98,17 @@ async fn resolve(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
                     .await;
                 }
                 None => {
-                    emit(&tx, job.id, JobEvent::Fail(job_error), None, None).await;
+                    emit(
+                        &tx,
+                        job.id,
+                        JobEvent::Fail {
+                            error: job_error,
+                            retryable: false,
+                        },
+                        None,
+                        None,
+                    )
+                    .await;
                 }
             }
         }
@@ -77,9 +116,14 @@ async fn resolve(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
 }
 
 async fn download(job: Job, streams: StreamSet, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
-    let selection = streams.choose(job.spec.quality);
-    let Some(stream) = streams.get(selection.actual) else {
-        fail(&tx, job.id, Stage::Download, "нет потока выбранного качества").await;
+    let Some(stream) = streams.get(job.spec.quality) else {
+        fail(
+            &tx,
+            job.id,
+            Stage::Download,
+            "нет потока запрошенного качества",
+        )
+        .await;
         return;
     };
 
@@ -106,12 +150,14 @@ async fn download(job: Job, streams: StreamSet, adapters: Arc<Adapters>, tx: mps
                 job.id,
                 JobEvent::DownloadFinished,
                 Some(streams),
-                Some(resume),
+                Some(resume.clone()),
             )
             .await
             {
                 return;
             }
+            let mut job = job;
+            job.resume = Some(resume);
             mux(job, adapters, tx).await;
         }
         Err(DownloadFailure { error, resume }) => {
@@ -131,7 +177,17 @@ async fn download(job: Job, streams: StreamSet, adapters: Arc<Adapters>, tx: mps
                     .await;
                 }
                 None => {
-                    emit(&tx, job.id, JobEvent::Fail(job_error), None, None).await;
+                    emit(
+                        &tx,
+                        job.id,
+                        JobEvent::Fail {
+                            error: job_error,
+                            retryable: false,
+                        },
+                        None,
+                        None,
+                    )
+                    .await;
                 }
             }
         }
@@ -139,11 +195,13 @@ async fn download(job: Job, streams: StreamSet, adapters: Arc<Adapters>, tx: mps
 }
 
 async fn mux(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
-    let output_rel = output_path(&job.spec);
+    let output_rel = output_path(&job.spec, job.id);
     let segments_dir = parts_dir(&job.spec.download_dir, job.id);
     let request = MuxRequest {
+        job_id: job.id,
         segments_dir: segments_dir.clone(),
         output: job.spec.download_dir.join(output_rel.as_path()),
+        total_segments: job.resume.as_ref().map(|cursor| cursor.total()),
     };
 
     match adapters.muxer.mux(request).await {
@@ -162,19 +220,38 @@ async fn mux(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
             .await;
         }
         Err(error) => {
-            let code = match error {
-                MuxError::Unsupported(_) => ErrorCode::Unsupported,
-                MuxError::Io(_) => ErrorCode::Io,
-                MuxError::Corrupt(_) => ErrorCode::Parse,
+            let (code, transient) = match &error {
+                MuxError::Unsupported(_) => (ErrorCode::Unsupported, false),
+                MuxError::Corrupt(_) => (ErrorCode::Parse, false),
+                MuxError::Io(_) => (ErrorCode::Io, true),
             };
-            emit(
-                &tx,
-                job.id,
-                JobEvent::Fail(JobError::new(Stage::Mux, code, error.to_string())),
-                None,
-                None,
-            )
-            .await;
+            if transient {
+                // A locked output file or a short disk hiccup: retry the mux
+                // with the same segments instead of killing the job.
+                emit(
+                    &tx,
+                    job.id,
+                    JobEvent::Wait {
+                        stage: Stage::Mux,
+                        reason: WaitReason::Server,
+                    },
+                    None,
+                    job.resume.clone(),
+                )
+                .await;
+            } else {
+                emit(
+                    &tx,
+                    job.id,
+                    JobEvent::Fail {
+                        error: JobError::new(Stage::Mux, code, error.to_string()),
+                        retryable: false,
+                    },
+                    None,
+                    None,
+                )
+                .await;
+            }
         }
     }
 }
@@ -200,7 +277,10 @@ async fn fail(tx: &mpsc::Sender<Command>, id: JobId, stage: Stage, message: &str
     let _ = tx
         .send(Command::Event {
             id,
-            event: JobEvent::Fail(JobError::new(stage, ErrorCode::Internal, message)),
+            event: JobEvent::Fail {
+                error: JobError::new(stage, ErrorCode::Internal, message),
+                retryable: false,
+            },
             streams: None,
             resume: None,
         })
@@ -228,7 +308,7 @@ fn classify_download(error: DownloadError) -> (Option<WaitReason>, JobError) {
         DownloadError::LinksExpired => (ErrorCode::Http, Some(WaitReason::LinksExpired)),
         DownloadError::Incomplete(_) => (ErrorCode::Network, Some(WaitReason::Server)),
         DownloadError::Unsupported(_) => (ErrorCode::Unsupported, None),
-        DownloadError::Io(_) => (ErrorCode::Io, None),
+        DownloadError::Io(_) => (ErrorCode::Io, Some(WaitReason::Server)),
         DownloadError::Parse(_) => (ErrorCode::Parse, None),
     };
     (wait, JobError::new(Stage::Download, code, error.to_string()))
@@ -238,12 +318,19 @@ pub fn parts_dir(download_dir: &std::path::Path, id: JobId) -> PathBuf {
     download_dir.join(".parts").join(id.to_string())
 }
 
-pub fn output_path(spec: &JobSpec) -> SafeRelPath {
+pub fn output_path(spec: &JobSpec, id: JobId) -> SafeRelPath {
     let title = sanitize_component(&spec.anime_title, 120);
     let dubbing = sanitize_component(&spec.dubbing, 60);
-    let file = format!("EP{:02}.mp4", spec.episode.get());
-    SafeRelPath::parse(&format!("{title}/{dubbing}/{file}"))
-        .unwrap_or_else(|_| SafeRelPath::parse(&format!("job-{}.mp4", spec.episode.get())).expect("static path"))
+    let file = format!("EP{:02} {}.mp4", spec.episode.get(), spec.quality);
+    SafeRelPath::parse(&format!("{title}/{dubbing}/{file}")).unwrap_or_else(|_| {
+        // Include the job id: two different anime must never share this file.
+        SafeRelPath::parse(&format!(
+            "job-{id}-EP{:02}-{}.mp4",
+            spec.episode.get(),
+            spec.quality
+        ))
+        .expect("static path")
+    })
 }
 
 struct Sink {
@@ -260,5 +347,156 @@ impl ProgressSink for Sink {
             segments_done: progress.segments_done,
             segments_total: progress.segments_total,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use url::Url;
+    use yummy_core::{
+        Bytes, JobSpec, JobState, Quality, Stream, StreamSet,
+    };
+
+    use crate::ports::{
+        DownloadError, DownloadFailure, DownloadRequest, DownloaderPort, MediaPort, MuxError,
+        MuxRequest, ProbePort, ProgressSink, ResolveError, ResolverPort,
+    };
+
+    struct Only360;
+    struct StubDownloader;
+    struct StubMuxer;
+    struct StubProbe;
+
+    #[async_trait]
+    impl ResolverPort for Only360 {
+        async fn resolve(&self, _: &Url) -> Result<StreamSet, ResolveError> {
+            Ok(StreamSet::new(vec![Stream {
+                quality: Quality::P360,
+                url: Url::parse("https://cdn.example/360.m3u8").unwrap(),
+                headers: Vec::new(),
+            }])
+            .unwrap())
+        }
+    }
+
+    #[async_trait]
+    impl DownloaderPort for StubDownloader {
+        async fn download(
+            &self,
+            _: DownloadRequest<'_>,
+            _: &dyn ProgressSink,
+        ) -> Result<SegmentCursor, DownloadFailure> {
+            Err(DownloadFailure {
+                error: DownloadError::Network("unused".to_owned()),
+                resume: SegmentCursor::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl MediaPort for StubMuxer {
+        async fn mux(&self, _: MuxRequest) -> Result<Bytes, MuxError> {
+            Err(MuxError::Corrupt("unused".to_owned()))
+        }
+    }
+
+    #[async_trait]
+    impl ProbePort for StubProbe {
+        async fn online(&self, _: &str, _: &[(String, String)]) -> bool {
+            false
+        }
+    }
+
+    fn job(quality: Quality) -> Job {
+        let mut job = Job::new(
+            JobId(1),
+            JobSpec {
+                anime_title: "Test".to_owned(),
+                episode: yummy_core::EpisodeNumber::new(1).unwrap(),
+                dubbing: "d".to_owned(),
+                quality,
+                iframe: Url::parse("https://kodik.example/episode/1").unwrap(),
+                download_dir: PathBuf::from("."),
+            },
+        );
+        job.state = JobState::Resolving;
+        job
+    }
+
+    struct IoMuxer;
+
+    #[async_trait]
+    impl MediaPort for IoMuxer {
+        async fn mux(&self, _: MuxRequest) -> Result<Bytes, MuxError> {
+            Err(MuxError::Io("locked".to_owned()))
+        }
+    }
+
+    #[test]
+    fn io_errors_are_retried() {
+        for (error, expected) in [
+            (DownloadError::Io("disk".to_owned()), Some(WaitReason::Server)),
+            (
+                DownloadError::Network("net".to_owned()),
+                Some(WaitReason::Network),
+            ),
+            (DownloadError::Unsupported("x".to_owned()), None),
+        ] {
+            let (wait, _) = classify_download(error);
+            assert_eq!(wait, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_io_waits_instead_of_failing() {
+        let adapters = Arc::new(Adapters {
+            resolver: Arc::new(Only360),
+            downloader: Arc::new(StubDownloader),
+            muxer: Arc::new(IoMuxer),
+            probe: Arc::new(StubProbe),
+        });
+        let (tx, mut rx) = mpsc::channel(4);
+
+        mux(job(Quality::P720), adapters, tx).await;
+
+        match rx.recv().await.expect("event") {
+            Command::Event {
+                event:
+                    JobEvent::Wait {
+                        stage: Stage::Mux,
+                        reason: WaitReason::Server,
+                    },
+                ..
+            } => {}
+            _ => panic!("expected a mux wait"),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_quality_fails_instead_of_falling_back() {
+        let adapters = Arc::new(Adapters {
+            resolver: Arc::new(Only360),
+            downloader: Arc::new(StubDownloader),
+            muxer: Arc::new(StubMuxer),
+            probe: Arc::new(StubProbe),
+        });
+        let (tx, mut rx) = mpsc::channel(4);
+
+        resolve(job(Quality::P720), adapters, tx).await;
+
+        let command = rx.recv().await.expect("event");
+        match command {
+            Command::Event {
+                event: JobEvent::Fail { error, retryable },
+                ..
+            } => {
+                assert_eq!(error.code, ErrorCode::Unsupported);
+                assert!(!retryable);
+                assert!(error.message.contains("720p"));
+            }
+            _ => panic!("expected a failure event"),
+        }
     }
 }

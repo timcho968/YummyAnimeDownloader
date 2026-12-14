@@ -3,10 +3,10 @@ use std::sync::{Arc, RwLock};
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
-use axum::http::{header, StatusCode, Uri};
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/anime", get(anime))
         .route("/api/jobs", get(list_jobs).post(create_jobs))
+        .route("/api/jobs/{id}/retry", post(retry_job))
         .route("/api/settings", get(get_settings).post(update_settings))
         .route("/ws", get(ws))
         .fallback(static_handler)
@@ -70,7 +71,7 @@ async fn update_settings(
     if !path.is_absolute() {
         return Err(ApiError::bad_request(
             "relative_path",
-            "нужен абсолютный путь, например D:\\Anime",
+            "нужен абсолютный путь",
         ));
     }
     std::fs::create_dir_all(&path)
@@ -165,8 +166,60 @@ async fn list_jobs(State(state): State<AppState>) -> Result<Json<Vec<Job>>, ApiE
     Ok(Json(jobs))
 }
 
-async fn ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+async fn retry_job(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<StatusCode, ApiError> {
+    let (reply, receiver) = oneshot::channel();
+    state
+        .manager
+        .send(Command::Retry {
+            id: JobId(id),
+            reply,
+        })
+        .await
+        .map_err(|_| ApiError::internal("менеджер загрузок остановлен"))?;
+    receiver
+        .await
+        .map_err(|_| ApiError::internal("менеджер не ответил"))?
+        .map_err(|message| ApiError::bad_request("retry", message))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn ws(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
     ws.on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+/// A browser always sends `Origin` on a WebSocket handshake. Reject foreign
+/// origins so an arbitrary web page cannot read the local job list.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST) else {
+        return false;
+    };
+    let (Ok(origin), Ok(host)) = (origin.to_str(), host.to_str()) else {
+        return false;
+    };
+    let Ok(origin) = Url::parse(origin) else {
+        return false;
+    };
+    let Some(origin_host) = origin.host_str() else {
+        return false;
+    };
+    let authority = match origin.port_or_known_default() {
+        Some(port) => format!("{origin_host}:{port}"),
+        None => origin_host.to_owned(),
+    };
+    authority.eq_ignore_ascii_case(host)
 }
 
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
@@ -289,10 +342,15 @@ impl ApiError {
                 StatusCode::BAD_GATEWAY
             }
         };
+        let message = if matches!(error, CatalogError::Http(404)) {
+            "аниме не найдено: проверь ссылку".to_owned()
+        } else {
+            error.to_string()
+        };
         Self {
             status,
             code: "catalog",
-            message: error.to_string(),
+            message,
         }
     }
 }
@@ -312,6 +370,37 @@ impl IntoResponse for ApiError {
 #[derive(RustEmbed)]
 #[folder = "../web/dist"]
 struct Assets;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(host: &str, origin: Option<&str>) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        map.insert(header::HOST, host.parse().unwrap());
+        if let Some(origin) = origin {
+            map.insert(header::ORIGIN, origin.parse().unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn websocket_origin_must_match_host() {
+        assert!(same_origin(&headers(
+            "127.0.0.1:28473",
+            Some("http://127.0.0.1:28473")
+        )));
+        assert!(same_origin(&headers("127.0.0.1:28473", None)));
+        assert!(!same_origin(&headers(
+            "127.0.0.1:28473",
+            Some("http://evil.example")
+        )));
+        assert!(!same_origin(&headers(
+            "127.0.0.1:28473",
+            Some("http://127.0.0.1:1234")
+        )));
+    }
+}
 
 async fn static_handler(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');

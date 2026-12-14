@@ -33,10 +33,6 @@ impl Slug {
             Err(InvalidSlug(raw.to_owned()))
         }
     }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 impl TryFrom<String> for Slug {
@@ -184,11 +180,6 @@ impl Bytes {
     }
 }
 
-impl fmt::Display for Bytes {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mb = self.0 as f64 / (1024.0 * 1024.0);
-        write!(f, "{mb:.1} MB")
-    }
-}
+
 
 

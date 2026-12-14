@@ -130,7 +130,13 @@ fn truncate_bytes(value: &str, max_bytes: usize) -> String {
     while !value.is_char_boundary(end) {
         end -= 1;
     }
-    value[..end].trim_end().to_owned()
+    // Truncation can create a trailing dot, which is invalid on Windows.
+    let trimmed = value[..end].trim_end_matches(&['.', ' '][..]);
+    if trimmed.is_empty() {
+        "untitled".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -188,5 +194,13 @@ mod tests {
         let result = sanitize_component(&long, 200);
         assert!(result.len() <= 200);
         assert!(result.is_char_boundary(result.len()));
+    }
+
+    #[test]
+    fn truncation_does_not_leave_a_trailing_dot() {
+        let raw = format!("{}.tail", "a".repeat(119));
+        let result = sanitize_component(&raw, 120);
+        assert_eq!(result, "a".repeat(119));
+        assert!(SafeRelPath::parse(&format!("{result}/x/EP01 720p.mp4")).is_ok());
     }
 }

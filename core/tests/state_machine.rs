@@ -56,7 +56,10 @@ fn event() -> impl Strategy<Value = JobEvent> {
         }),
         (stage(), wait_reason()).prop_map(|(stage, reason)| JobEvent::Wait { stage, reason }),
         Just(JobEvent::Wake),
-        error().prop_map(JobEvent::Fail),
+        (error(), any::<bool>()).prop_map(|(error, retryable)| JobEvent::Fail {
+            error,
+            retryable
+        }),
     ]
 }
 
@@ -83,10 +86,13 @@ proptest! {
             let completed = JobState::Completed { output: "x/EP01.mp4".into(), bytes: Bytes(1) };
             prop_assert!(completed.advance(event.clone()).is_err());
 
-            let failed = JobState::Failed {
-                error: JobError::new(Stage::Mux, ErrorCode::Internal, "boom"),
-            };
-            prop_assert!(failed.advance(event).is_err());
+            for retryable in [false, true] {
+                let failed = JobState::Failed {
+                    error: JobError::new(Stage::Mux, ErrorCode::Internal, "boom"),
+                    retryable,
+                };
+                prop_assert!(failed.advance(event.clone()).is_err());
+            }
         }
     }
 }

@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +28,15 @@ pub struct Job {
     pub streams: Option<crate::stream::StreamSet>,
     #[serde(skip)]
     pub resume: Option<SegmentCursor>,
+    /// Automatic retry counters per stage. Reset by successful stages and manual retry.
+    #[serde(skip)]
+    pub resolve_attempts: u32,
+    #[serde(skip)]
+    pub download_attempts: u32,
+    #[serde(skip)]
+    pub link_attempts: u32,
+    #[serde(skip)]
+    pub network_attempts: u32,
 }
 
 impl Job {
@@ -39,6 +47,10 @@ impl Job {
             state: JobState::Queued,
             streams: None,
             resume: None,
+            resolve_attempts: 0,
+            download_attempts: 0,
+            link_attempts: 0,
+            network_attempts: 0,
         }
     }
 }
@@ -61,9 +73,12 @@ pub enum JobState {
         output: String,
         bytes: Bytes,
     },
-    /// Terminal: only non-retryable failures end up here. Retryable ones go to Waiting.
+    /// Terminal. `retryable` is true when automatic attempts were exhausted,
+    /// so the UI offers a manual retry.
     Failed {
         error: JobError,
+        /// True when automatic attempts were exhausted and a manual retry is allowed.
+        retryable: bool,
     },
 }
 
@@ -143,6 +158,11 @@ impl SegmentCursor {
         index < self.total && self.done.insert(index)
     }
 
+    /// Returns true when the segment was marked as done and is now forgotten.
+    pub fn unmark(&mut self, index: u32) -> bool {
+        self.done.remove(&index)
+    }
+
     pub fn missing(&self) -> Vec<u32> {
         (0..self.total)
             .filter(|index| !self.done.contains(index))
@@ -166,7 +186,10 @@ pub enum JobEvent {
         reason: WaitReason,
     },
     Wake,
-    Fail(JobError),
+    Fail {
+        error: JobError,
+        retryable: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,8 +284,8 @@ impl JobState {
                 | Self::Ready { .. }
                 | Self::Downloading
                 | Self::Muxing,
-                JobEvent::Fail(error),
-            ) => Self::Failed { error },
+                JobEvent::Fail { error, retryable },
+            ) => Self::Failed { error, retryable },
 
             (Self::Completed { .. } | Self::Failed { .. }, _) => {
                 return Err(TransitionError { from, event: event_kind });
@@ -285,7 +308,7 @@ impl JobEvent {
             Self::MuxFinished { .. } => EventKind::MuxFinished,
             Self::Wait { .. } => EventKind::Wait,
             Self::Wake => EventKind::Wake,
-            Self::Fail(_) => EventKind::Fail,
+            Self::Fail { .. } => EventKind::Fail,
         }
     }
 }
@@ -297,11 +320,6 @@ pub struct TransitionError {
     pub event: EventKind,
 }
 
-impl fmt::Display for JobState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.kind())
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -348,13 +366,17 @@ mod tests {
             JobEvent::Start,
             JobEvent::Resolved(selection()),
             JobEvent::Wake,
-            JobEvent::Fail(error()),
+            JobEvent::Fail {
+                error: error(),
+                retryable: false,
+            },
         ] {
             assert!(completed.clone().advance(event).is_err());
         }
 
         let failed = JobState::Failed {
             error: error(),
+            retryable: false,
         };
         assert!(failed.advance(JobEvent::Start).is_err());
     }
@@ -383,6 +405,34 @@ mod tests {
                 JobState::Resolving
             ));
         }
+    }
+
+    #[test]
+    fn unmark_forgets_a_finished_segment() {
+        let mut cursor = SegmentCursor::new(3);
+        assert!(cursor.mark(1));
+        assert!(cursor.is_done(1));
+        assert!(cursor.unmark(1));
+        assert!(!cursor.is_done(1));
+        assert!(!cursor.unmark(1));
+        assert_eq!(cursor.done_count(), 0);
+    }
+
+    #[test]
+    fn retryable_failure_keeps_flag() {
+        let state = JobState::Downloading
+            .advance(JobEvent::Fail {
+                error: error(),
+                retryable: true,
+            })
+            .unwrap();
+        assert!(matches!(
+            state,
+            JobState::Failed {
+                retryable: true,
+                ..
+            }
+        ));
     }
 
     #[test]
