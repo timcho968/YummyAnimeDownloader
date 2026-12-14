@@ -12,7 +12,6 @@ pub enum JobUpdate {
     Progress {
         id: JobId,
         done: u64,
-        total: Option<u64>,
         speed_bps: u64,
         segments_done: u32,
         segments_total: u32,

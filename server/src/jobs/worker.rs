@@ -14,38 +14,28 @@ use crate::ports::{
     ProgressSink, ResolveError,
 };
 
-pub async fn run(
-    job: Job,
-    adapters: Arc<Adapters>,
-    tx: mpsc::Sender<Command>,
-    download_dir: PathBuf,
-) {
+pub async fn run(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
     match job.state {
         JobState::Queued => {
             if !emit(&tx, job.id, JobEvent::Start, None, None).await {
                 return;
             }
-            resolve(job, adapters, tx, download_dir).await;
+            resolve(job, adapters, tx).await;
         }
-        JobState::Resolving => resolve(job, adapters, tx, download_dir).await,
+        JobState::Resolving => resolve(job, adapters, tx).await,
         JobState::Ready { .. } | JobState::Downloading => {
             let Some(streams) = job.streams.clone() else {
                 fail(&tx, job.id, Stage::Download, "нет ссылок для загрузки").await;
                 return;
             };
-            download(job, streams, adapters, tx, download_dir).await;
+            download(job, streams, adapters, tx).await;
         }
-        JobState::Muxing => mux(job, adapters, tx, download_dir).await,
+        JobState::Muxing => mux(job, adapters, tx).await,
         _ => {}
     }
 }
 
-async fn resolve(
-    job: Job,
-    adapters: Arc<Adapters>,
-    tx: mpsc::Sender<Command>,
-    download_dir: PathBuf,
-) {
+async fn resolve(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
     match adapters.resolver.resolve(&job.spec.iframe).await {
         Ok(streams) => {
             let selection = streams.choose(job.spec.quality);
@@ -60,7 +50,7 @@ async fn resolve(
             {
                 return;
             }
-            download(job, streams, adapters, tx, download_dir).await;
+            download(job, streams, adapters, tx).await;
         }
         Err(error) => {
             let (wait, job_error) = classify_resolve(error);
@@ -86,13 +76,7 @@ async fn resolve(
     }
 }
 
-async fn download(
-    job: Job,
-    streams: StreamSet,
-    adapters: Arc<Adapters>,
-    tx: mpsc::Sender<Command>,
-    download_dir: PathBuf,
-) {
+async fn download(job: Job, streams: StreamSet, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
     let selection = streams.choose(job.spec.quality);
     let Some(stream) = streams.get(selection.actual) else {
         fail(&tx, job.id, Stage::Download, "нет потока выбранного качества").await;
@@ -111,24 +95,24 @@ async fn download(
     };
     let request = DownloadRequest {
         stream,
-        parts_dir: parts_dir(&download_dir, job.id),
+        parts_dir: parts_dir(&job.spec.download_dir, job.id),
         resume: job.resume.clone(),
     };
 
     match adapters.downloader.download(request, &sink).await {
-        Ok(outcome) => {
+        Ok(resume) => {
             if !emit(
                 &tx,
                 job.id,
                 JobEvent::DownloadFinished,
                 Some(streams),
-                Some(outcome.resume),
+                Some(resume),
             )
             .await
             {
                 return;
             }
-            mux(job, adapters, tx, download_dir).await;
+            mux(job, adapters, tx).await;
         }
         Err(DownloadFailure { error, resume }) => {
             let (wait, job_error) = classify_download(error);
@@ -154,26 +138,23 @@ async fn download(
     }
 }
 
-async fn mux(
-    job: Job,
-    adapters: Arc<Adapters>,
-    tx: mpsc::Sender<Command>,
-    download_dir: PathBuf,
-) {
+async fn mux(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
     let output_rel = output_path(&job.spec);
+    let segments_dir = parts_dir(&job.spec.download_dir, job.id);
     let request = MuxRequest {
-        segments_dir: parts_dir(&download_dir, job.id),
-        output: download_dir.join(output_rel.as_path()),
+        segments_dir: segments_dir.clone(),
+        output: job.spec.download_dir.join(output_rel.as_path()),
     };
 
     match adapters.muxer.mux(request).await {
-        Ok(muxed) => {
+        Ok(bytes) => {
+            let _ = tokio::fs::remove_dir_all(&segments_dir).await;
             emit(
                 &tx,
                 job.id,
                 JobEvent::MuxFinished {
                     output: output_rel.to_string(),
-                    bytes: muxed.bytes,
+                    bytes,
                 },
                 None,
                 None,
@@ -275,7 +256,6 @@ impl ProgressSink for Sink {
         let _ = self.tx.try_send(Command::Progress {
             id: self.id,
             done: progress.done,
-            total: progress.total,
             speed_bps: progress.speed_bps,
             segments_done: progress.segments_done,
             segments_total: progress.segments_total,

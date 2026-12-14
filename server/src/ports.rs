@@ -21,18 +21,13 @@ pub trait DownloaderPort: Send + Sync {
         &self,
         request: DownloadRequest<'_>,
         progress: &dyn ProgressSink,
-    ) -> Result<DownloadOutcome, DownloadFailure>;
+    ) -> Result<SegmentCursor, DownloadFailure>;
 }
 
 pub struct DownloadRequest<'a> {
     pub stream: &'a Stream,
     pub parts_dir: PathBuf,
     pub resume: Option<SegmentCursor>,
-}
-
-#[derive(Debug, Clone)]
-pub struct DownloadOutcome {
-    pub resume: SegmentCursor,
 }
 
 #[derive(Debug)]
@@ -48,7 +43,6 @@ pub trait ProgressSink: Send + Sync {
 #[derive(Debug, Clone, Copy)]
 pub struct ProgressEvent {
     pub done: u64,
-    pub total: Option<u64>,
     pub speed_bps: u64,
     pub segments_done: u32,
     pub segments_total: u32,
@@ -56,18 +50,13 @@ pub struct ProgressEvent {
 
 #[async_trait]
 pub trait MediaPort: Send + Sync {
-    async fn mux(&self, request: MuxRequest) -> Result<Muxed, MuxError>;
+    async fn mux(&self, request: MuxRequest) -> Result<Bytes, MuxError>;
 }
 
 #[derive(Debug, Clone)]
 pub struct MuxRequest {
     pub segments_dir: PathBuf,
     pub output: PathBuf,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct Muxed {
-    pub bytes: Bytes,
 }
 
 #[async_trait]

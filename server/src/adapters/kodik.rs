@@ -5,7 +5,7 @@ use base64::Engine;
 use regex::Regex;
 use serde_json::Value;
 use url::Url;
-use yummy_core::{Quality, Stream, StreamKind, StreamSet};
+use yummy_core::{Quality, Stream, StreamSet};
 
 use crate::ports::{ResolveError, ResolverPort};
 
@@ -114,7 +114,6 @@ impl ResolverPort for KodikResolver {
             };
             streams.push(Stream {
                 quality,
-                kind: StreamKind::Hls,
                 url,
                 headers: vec![
                     ("Referer".to_owned(), DEFAULT_REFERER.to_owned()),

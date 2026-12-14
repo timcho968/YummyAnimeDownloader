@@ -13,4 +13,4 @@ pub use job::{
     WaitReason,
 };
 pub use path::{sanitize_component, PathError, SafeRelPath};
-pub use stream::{Selection, Stream, StreamKind, StreamSet};
+pub use stream::{Selection, Stream, StreamSet};

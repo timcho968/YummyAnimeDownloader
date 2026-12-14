@@ -282,13 +282,13 @@ h3 {
     background: #444;
 }
 
-.downloads-list, .progress-list {
+.progress-list {
     display: flex;
     flex-direction: column;
     gap: 8px;
 }
 
-.download-item, .progress-item {
+.progress-item {
     background: #1a1a1a;
     border: 1px solid #2a2a2a;
     border-radius: 8px;
@@ -334,10 +334,6 @@ h3 {
     color: #888;
 }
 
-.hidden {
-    display: none;
-}
-
 .empty-state {
     text-align: center;
     padding: 30px;
@@ -360,50 +356,6 @@ h3 {
 
 ::-webkit-scrollbar-thumb:hover {
     background: #555;
-}
-
-.download-dir-group {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 15px;
-}
-
-.download-dir-group label {
-    font-size: 13px;
-    color: #888;
-    white-space: nowrap;
-}
-
-.download-dir-group input {
-    flex: 1;
-    padding: 8px 12px;
-    background: #1a1a1a;
-    border: 1px solid #333;
-    border-radius: 6px;
-    color: #fff;
-    font-size: 13px;
-    outline: none;
-}
-
-.download-dir-group input:focus {
-    border-color: #6c5ce7;
-}
-
-.download-dir-group button {
-    padding: 8px 12px;
-    background: #333;
-    color: #fff;
-    border: none;
-    border-radius: 6px;
-    cursor: pointer;
-    font-size: 13px;
-    transition: background 0.2s;
-    white-space: nowrap;
-}
-
-.download-dir-group button:hover {
-    background: #444;
 }
 
 .job-title {
@@ -525,4 +477,49 @@ h3 {
     height: 100%;
     background: #6c5ce7;
     border-radius: 2px;
+}
+
+.settings-section {
+    margin-bottom: 20px;
+}
+
+.settings-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.settings-row label {
+    font-size: 13px;
+    color: #888;
+    white-space: nowrap;
+}
+
+.settings-row input {
+    flex: 1;
+    padding: 10px 12px;
+    background: #1a1a1a;
+    border: 1px solid #333;
+    border-radius: 8px;
+    color: #fff;
+    font-size: 13px;
+    outline: none;
+}
+
+.settings-row input:focus {
+    border-color: #6c5ce7;
+}
+
+.settings-row button {
+    padding: 10px 16px;
+    background: #333;
+    color: #fff;
+    border: none;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 13px;
+}
+
+.settings-row button:hover {
+    background: #444;
 }

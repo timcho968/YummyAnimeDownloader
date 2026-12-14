@@ -179,14 +179,8 @@ pub struct InvalidEpisode(pub u16);
 pub struct Bytes(pub u64);
 
 impl Bytes {
-    pub const ZERO: Self = Self(0);
-
     pub fn get(self) -> u64 {
         self.0
-    }
-
-    pub fn saturating_add(self, other: u64) -> Self {
-        Self(self.0.saturating_add(other))
     }
 }
 

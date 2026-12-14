@@ -1,12 +1,12 @@
 mod adapters;
 mod api;
-mod config;
 mod jobs;
 mod ports;
+mod settings;
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
-use clap::Parser;
 use tokio::sync::broadcast;
 use tracing_subscriber::prelude::*;
 
@@ -15,23 +15,20 @@ use adapters::kodik::KodikResolver;
 use adapters::media::TransmuxMuxer;
 use adapters::probe::HttpProbe;
 use adapters::yani::YaniCatalog;
-use config::Config;
-use jobs::ManagerOptions;
 use ports::Adapters;
+use settings::{PARALLEL, PORT};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = Config::parse()
-        .validate()
-        .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
     init_tracing();
 
-    let download_dir = config
-        .download_dir
-        .clone()
-        .unwrap_or_else(default_download_dir);
-    std::fs::create_dir_all(&download_dir)?;
-    let parts = download_dir.join(".parts");
+    let download_dir = Arc::new(RwLock::new(settings::load_download_dir()));
+    let current_dir = download_dir
+        .read()
+        .map_err(|_| std::io::Error::other("settings lock poisoned"))?
+        .clone();
+    std::fs::create_dir_all(&current_dir)?;
+    let parts = current_dir.join(".parts");
     if parts.exists() {
         std::fs::remove_dir_all(&parts)?;
     }
@@ -45,26 +42,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let (events, _) = broadcast::channel(1024);
-    let manager = jobs::spawn(
-        adapters,
-        ManagerOptions {
-            download_dir: download_dir.clone(),
-            parallel: config.parallel,
-        },
-        events.clone(),
-    );
+    let manager = jobs::spawn(adapters, download_dir.clone(), PARALLEL, events.clone());
 
     let state = api::AppState {
         manager,
         catalog,
         events,
+        download_dir: download_dir.clone(),
     };
     let app = api::router(state);
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await?;
-    let url = format!("http://127.0.0.1:{}", config.port);
+    let url = format!("http://127.0.0.1:{PORT}");
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", PORT)).await {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            if existing_instance(&url).await {
+                tracing::info!("already running: {url}");
+                let _ = open::that(&url);
+                return Ok(());
+            }
+            return Err(format!("порт {PORT} занят другим приложением").into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+
     tracing::info!("YummyAnime Downloader: {url}");
-    tracing::info!("Download directory: {}", download_dir.display());
+    tracing::info!("Download directory: {}", current_dir.display());
     if let Err(error) = open::that(&url) {
         tracing::warn!("could not open the browser: {error}");
     }
@@ -76,11 +79,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn default_download_dir() -> std::path::PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("downloads")))
-        .unwrap_or_else(|| std::path::PathBuf::from("downloads"))
+async fn existing_instance(url: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    match client.get(format!("{url}/api/settings")).send().await {
+        Ok(response) if response.status().is_success() => response
+            .json::<serde_json::Value>()
+            .await
+            .map(|value| value.get("download_dir").is_some())
+            .unwrap_or(false),
+        _ => false,
+    }
 }
 
 fn init_tracing() {

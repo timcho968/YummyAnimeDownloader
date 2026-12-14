@@ -45,18 +45,6 @@ impl SafeRelPath {
     pub fn as_path(&self) -> &Path {
         &self.0
     }
-
-    pub fn into_path_buf(self) -> PathBuf {
-        self.0
-    }
-
-    /// Extend the path with already-validated components (e.g. file name).
-    pub fn with_file_name(&self, name: &str) -> Result<Self, PathError> {
-        validate_component(name)?;
-        let mut out = self.0.clone();
-        out.push(name);
-        Ok(Self(out))
-    }
 }
 
 impl fmt::Display for SafeRelPath {

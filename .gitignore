@@ -6,3 +6,4 @@ logs/
 # release packages and the generated frontend bundle
 /dist/
 web/dist/
+config.json

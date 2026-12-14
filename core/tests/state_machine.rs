@@ -84,7 +84,6 @@ proptest! {
             prop_assert!(completed.advance(event.clone()).is_err());
 
             let failed = JobState::Failed {
-                stage: Stage::Mux,
                 error: JobError::new(Stage::Mux, ErrorCode::Internal, "boom"),
             };
             prop_assert!(failed.advance(event).is_err());

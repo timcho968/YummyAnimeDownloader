@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -15,21 +16,75 @@ use yummy_core::{Anime, EpisodeNumber, Job, JobId, JobUpdate, Quality, Slug};
 
 use crate::jobs::Command;
 use crate::ports::{CatalogError, CatalogPort};
+use crate::settings;
 
 #[derive(Clone)]
 pub struct AppState {
     pub manager: mpsc::Sender<Command>,
     pub catalog: Arc<dyn CatalogPort>,
     pub events: broadcast::Sender<JobUpdate>,
+    pub download_dir: Arc<RwLock<PathBuf>>,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/anime", get(anime))
         .route("/api/jobs", get(list_jobs).post(create_jobs))
+        .route("/api/settings", get(get_settings).post(update_settings))
         .route("/ws", get(ws))
         .fallback(static_handler)
         .with_state(state)
+}
+
+#[derive(Debug, Serialize)]
+struct SettingsDto {
+    download_dir: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateSettingsRequest {
+    download_dir: String,
+}
+
+async fn get_settings(State(state): State<AppState>) -> Result<Json<SettingsDto>, ApiError> {
+    let dir = state
+        .download_dir
+        .read()
+        .map_err(|_| ApiError::internal("настройки недоступны"))?
+        .clone();
+    Ok(Json(SettingsDto {
+        download_dir: dir.to_string_lossy().into_owned(),
+    }))
+}
+
+async fn update_settings(
+    State(state): State<AppState>,
+    Json(request): Json<UpdateSettingsRequest>,
+) -> Result<Json<SettingsDto>, ApiError> {
+    let raw = request.download_dir.trim();
+    if raw.is_empty() {
+        return Err(ApiError::bad_request("empty_path", "путь не может быть пустым"));
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err(ApiError::bad_request(
+            "relative_path",
+            "нужен абсолютный путь, например D:\\Anime",
+        ));
+    }
+    std::fs::create_dir_all(&path)
+        .map_err(|error| ApiError::bad_request("bad_path", error.to_string()))?;
+    settings::save_download_dir(&path)
+        .map_err(|error| ApiError::internal(format!("не удалось сохранить настройки: {error}")))?;
+    *state
+        .download_dir
+        .write()
+        .map_err(|_| ApiError::internal("настройки недоступны"))? = path.clone();
+
+    Ok(Json(SettingsDto {
+        download_dir: path.to_string_lossy().into_owned(),
+    }))
 }
 
 #[derive(Debug, Deserialize)]

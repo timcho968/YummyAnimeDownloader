@@ -1,19 +1,23 @@
 use std::collections::BTreeSet;
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{Bytes, EpisodeNumber, JobId, Quality, Slug};
+use crate::ids::{Bytes, EpisodeNumber, JobId, Quality};
 use crate::stream::Selection;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSpec {
-    pub anime_slug: Slug,
     pub anime_title: String,
     pub episode: EpisodeNumber,
     pub dubbing: String,
     pub quality: Quality,
     pub iframe: url::Url,
+    /// Pinned when the job is created, so changing the global setting does not
+    /// move a running download.
+    #[serde(skip)]
+    pub download_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,7 +63,6 @@ pub enum JobState {
     },
     /// Terminal: only non-retryable failures end up here. Retryable ones go to Waiting.
     Failed {
-        stage: Stage,
         error: JobError,
     },
 }
@@ -259,10 +262,7 @@ impl JobState {
                 | Self::Downloading
                 | Self::Muxing,
                 JobEvent::Fail(error),
-            ) => Self::Failed {
-                stage: error.stage,
-                error,
-            },
+            ) => Self::Failed { error },
 
             (Self::Completed { .. } | Self::Failed { .. }, _) => {
                 return Err(TransitionError { from, event: event_kind });
@@ -354,7 +354,6 @@ mod tests {
         }
 
         let failed = JobState::Failed {
-            stage: Stage::Resolve,
             error: error(),
         };
         assert!(failed.advance(JobEvent::Start).is_err());

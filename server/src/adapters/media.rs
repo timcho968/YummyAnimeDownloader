@@ -14,7 +14,7 @@ use transmux::progressive::ProgressiveMuxStage;
 use transmux::{DemuxEvent, StreamingTsDemux, TrackSpec, TsDemuxLimits};
 use yummy_core::Bytes;
 
-use crate::ports::{MediaPort, MuxError, MuxRequest, Muxed};
+use crate::ports::{MediaPort, MuxError, MuxRequest};
 
 const MOVIE_TIMESCALE: u32 = 1000;
 
@@ -22,14 +22,14 @@ pub struct TransmuxMuxer;
 
 #[async_trait]
 impl MediaPort for TransmuxMuxer {
-    async fn mux(&self, request: MuxRequest) -> Result<Muxed, MuxError> {
+    async fn mux(&self, request: MuxRequest) -> Result<Bytes, MuxError> {
         tokio::task::spawn_blocking(move || mux_blocking(&request))
             .await
             .map_err(|error| MuxError::Corrupt(format!("mux task: {error}")))?
     }
 }
 
-fn mux_blocking(request: &MuxRequest) -> Result<Muxed, MuxError> {
+fn mux_blocking(request: &MuxRequest) -> Result<Bytes, MuxError> {
     let specs = discover_tracks(&request.segments_dir)?;
     if specs.is_empty() {
         return Err(MuxError::Corrupt("в сегментах нет дорожек".to_owned()));
@@ -131,9 +131,7 @@ fn mux_blocking(request: &MuxRequest) -> Result<Muxed, MuxError> {
     }
     std::fs::rename(&temp, &request.output).map_err(io_error)?;
 
-    Ok(Muxed {
-        bytes: Bytes(end),
-    })
+    Ok(Bytes(end))
 }
 
 fn discover_tracks(dir: &Path) -> Result<Vec<TrackSpec>, MuxError> {
@@ -249,12 +247,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let output = temp.path().join("episode.mp4");
 
-        let muxed = mux_blocking(&MuxRequest {
+        let bytes = mux_blocking(&MuxRequest {
             segments_dir,
             output: output.clone(),
         })
         .expect("mux must succeed");
-        assert!(muxed.bytes.get() > 100_000);
+        assert!(bytes.get() > 100_000);
 
         let size = std::fs::metadata(&output).unwrap().len();
         let mut file = File::open(&output).unwrap();

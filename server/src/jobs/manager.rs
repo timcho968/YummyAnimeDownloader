@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc, Semaphore};
@@ -15,24 +15,21 @@ use super::worker;
 use super::Command;
 use crate::ports::Adapters;
 
-pub struct ManagerOptions {
-    pub download_dir: PathBuf,
-    pub parallel: u8,
-}
-
 pub fn spawn(
     adapters: Arc<Adapters>,
-    options: ManagerOptions,
+    download_dir: Arc<RwLock<PathBuf>>,
+    parallel: u8,
     events: broadcast::Sender<JobUpdate>,
 ) -> mpsc::Sender<Command> {
     let (tx, rx) = mpsc::channel(1024);
-    tokio::spawn(run(adapters, options, events, tx.clone(), rx));
+    tokio::spawn(run(adapters, download_dir, parallel, events, tx.clone(), rx));
     tx
 }
 
 async fn run(
     adapters: Arc<Adapters>,
-    options: ManagerOptions,
+    download_dir: Arc<RwLock<PathBuf>>,
+    parallel: u8,
     events: broadcast::Sender<JobUpdate>,
     tx: mpsc::Sender<Command>,
     mut rx: mpsc::Receiver<Command>,
@@ -40,9 +37,9 @@ async fn run(
     let mut manager = Manager {
         jobs: BTreeMap::new(),
         next_id: 0,
-        semaphore: Arc::new(Semaphore::new(usize::from(options.parallel))),
+        semaphore: Arc::new(Semaphore::new(usize::from(parallel))),
         adapters,
-        download_dir: options.download_dir,
+        download_dir,
         events,
         tx,
         probe_active: false,
@@ -58,7 +55,7 @@ struct Manager {
     next_id: u64,
     semaphore: Arc<Semaphore>,
     adapters: Arc<Adapters>,
-    download_dir: PathBuf,
+    download_dir: Arc<RwLock<PathBuf>>,
     events: broadcast::Sender<JobUpdate>,
     tx: mpsc::Sender<Command>,
     probe_active: bool,
@@ -91,7 +88,6 @@ impl Manager {
             Command::Progress {
                 id,
                 done,
-                total,
                 speed_bps,
                 segments_done,
                 segments_total,
@@ -99,7 +95,6 @@ impl Manager {
                 let _ = self.events.send(JobUpdate::Progress {
                     id,
                     done,
-                    total,
                     speed_bps,
                     segments_done,
                     segments_total,
@@ -146,6 +141,11 @@ impl Manager {
         episodes.sort();
         episodes.dedup();
 
+        let Ok(download_dir) = self.download_dir.read().map(|dir| dir.clone()) else {
+            let _ = reply.send(Err("настройки недоступны".to_owned()));
+            return;
+        };
+
         let mut chosen = Vec::with_capacity(episodes.len());
         for number in episodes {
             match anime
@@ -165,12 +165,12 @@ impl Manager {
             self.next_id += 1;
             let id = JobId(self.next_id);
             let spec = JobSpec {
-                anime_slug: anime.slug.clone(),
                 anime_title: anime.title.clone(),
                 episode: episode.number,
                 dubbing: dubbing.clone(),
                 quality,
                 iframe: episode.iframe,
+                download_dir: download_dir.clone(),
             };
             let job = Job::new(id, spec);
             self.jobs.insert(id, job.clone());
@@ -216,7 +216,6 @@ impl Manager {
             Err(error) => {
                 let stage = stage_of(&previous);
                 job.state = JobState::Failed {
-                    stage,
                     error: JobError::new(
                         stage,
                         ErrorCode::Internal,
@@ -247,7 +246,6 @@ impl Manager {
             Err(error) => {
                 let stage = stage_of(&job.state);
                 job.state = JobState::Failed {
-                    stage,
                     error: JobError::new(
                         stage,
                         ErrorCode::Internal,
@@ -302,13 +300,12 @@ impl Manager {
     fn spawn_worker(&self, job: Job) {
         let adapters = self.adapters.clone();
         let tx = self.tx.clone();
-        let download_dir = self.download_dir.clone();
         let semaphore = self.semaphore.clone();
         tokio::spawn(async move {
             let Ok(_permit) = semaphore.acquire_owned().await else {
                 return;
             };
-            worker::run(job, adapters, tx, download_dir).await;
+            worker::run(job, adapters, tx).await;
         });
     }
 }

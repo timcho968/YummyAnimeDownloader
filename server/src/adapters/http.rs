@@ -9,7 +9,7 @@ use url::Url;
 use yummy_core::{SegmentCursor, Stream};
 
 use crate::ports::{
-    DownloadError, DownloadFailure, DownloadOutcome, DownloadRequest, DownloaderPort,
+    DownloadError, DownloadFailure, DownloadRequest, DownloaderPort,
     ProgressEvent, ProgressSink,
 };
 
@@ -38,7 +38,7 @@ impl DownloaderPort for HttpDownloader {
         &self,
         request: DownloadRequest<'_>,
         progress: &dyn ProgressSink,
-    ) -> Result<DownloadOutcome, DownloadFailure> {
+    ) -> Result<SegmentCursor, DownloadFailure> {
         let headers = header_map(request.stream);
 
         let playlist = match self
@@ -109,16 +109,13 @@ impl DownloaderPort for HttpDownloader {
         let missing = cursor.missing();
         progress.update(ProgressEvent {
             done: downloaded,
-            total: None,
             speed_bps: 0,
             segments_done: cursor.done_count(),
             segments_total: cursor.total(),
         });
 
         if missing.is_empty() {
-            return Ok(DownloadOutcome {
-                resume: cursor,
-            });
+            return Ok(cursor);
         }
 
         let mut stream = futures::stream::iter(missing.into_iter().map(|index| {
@@ -154,7 +151,6 @@ impl DownloaderPort for HttpDownloader {
                         last_report = now;
                         progress.update(ProgressEvent {
                             done: downloaded,
-                            total: None,
                             speed_bps: speed,
                             segments_done: cursor.done_count(),
                             segments_total: cursor.total(),
@@ -172,15 +168,12 @@ impl DownloaderPort for HttpDownloader {
 
         progress.update(ProgressEvent {
             done: downloaded,
-            total: None,
             speed_bps: 0,
             segments_done: cursor.done_count(),
             segments_total: cursor.total(),
         });
 
-        Ok(DownloadOutcome {
-            resume: cursor,
-        })
+        Ok(cursor)
     }
 }
 
@@ -326,7 +319,6 @@ mod tests {
     fn headers_are_forwarded() {
         let stream = Stream {
             quality: Quality::P720,
-            kind: yummy_core::StreamKind::Hls,
             url: base(),
             headers: vec![("Referer".into(), "https://yummyani.me/".into())],
         };
@@ -340,7 +332,7 @@ mod resume_tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-    use yummy_core::{Quality, StreamKind};
+    use yummy_core::Quality;
 
     struct NoProgress;
 
@@ -351,7 +343,6 @@ mod resume_tests {
     fn stream(server: &MockServer) -> Stream {
         Stream {
             quality: Quality::P720,
-            kind: StreamKind::Hls,
             url: Url::parse(&format!("{}/playlist.m3u8", server.uri())).unwrap(),
             headers: Vec::new(),
         }
@@ -418,7 +409,7 @@ mod resume_tests {
             .await
             .expect("resume completes");
 
-        assert!(outcome.resume.is_complete());
+        assert!(outcome.is_complete());
         for index in 0..4 {
             assert!(dir.path().join(format!("seg-{index:05}.ts")).exists());
         }

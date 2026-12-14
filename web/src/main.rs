@@ -12,7 +12,6 @@ use yummy_core::{Anime, EpisodeNumber, Job, JobId, JobState, JobUpdate, WaitReas
 #[derive(Debug, Clone)]
 struct ProgressInfo {
     done: u64,
-    total: Option<u64>,
     speed_bps: u64,
     segments_done: u32,
     segments_total: u32,
@@ -42,8 +41,14 @@ fn App() -> impl IntoView {
     let progress = RwSignal::new(HashMap::<JobId, ProgressInfo>::new());
     let range_from = RwSignal::new(String::new());
     let range_to = RwSignal::new(String::new());
+    let download_dir = RwSignal::new(String::new());
+    let settings_status = RwSignal::new(String::new());
+    let settings_error = RwSignal::new(false);
 
     spawn_local(async move {
+        if let Ok(dir) = fetch_settings().await {
+            download_dir.set(dir);
+        }
         if let Ok(list) = fetch_jobs().await {
             jobs.set(list);
         }
@@ -73,6 +78,24 @@ fn App() -> impl IntoView {
                 Err(error) => {
                     status_error.set(true);
                     status.set(format!("Ошибка: {error}"));
+                }
+            }
+        });
+    };
+
+    let save_settings = move |_| {
+        let value = download_dir.get();
+        spawn_local(async move {
+            settings_error.set(false);
+            settings_status.set("Сохранение...".to_owned());
+            match update_settings(&value).await {
+                Ok(dir) => {
+                    download_dir.set(dir);
+                    settings_status.set("Сохранено".to_owned());
+                }
+                Err(error) => {
+                    settings_error.set(true);
+                    settings_status.set(format!("Ошибка: {error}"));
                 }
             }
         });
@@ -145,7 +168,7 @@ fn App() -> impl IntoView {
                 }
                 Ok(response) => {
                     status_error.set(true);
-                    status.set(format!("Ошибка: HTTP {}", response.status()));
+                    status.set(format!("Ошибка: {}", http_error(response).await));
                 }
                 Err(error) => {
                     status_error.set(true);
@@ -252,24 +275,14 @@ fn App() -> impl IntoView {
                 let (label, label_class) = state_text(&job.state);
                 let percent = match &job.state {
                     JobState::Completed { .. } | JobState::Failed { .. } => 100.0,
-                    _ => {
-                        let by_bytes = info
-                            .as_ref()
-                            .and_then(|info| info.total)
-                            .filter(|total| *total > 0)
-                            .map(|total| {
-                                let done = info.as_ref().map(|info| info.done).unwrap_or(0);
-                                (done as f64 / total as f64 * 100.0).min(100.0)
-                            });
-                        let by_segments = info
-                            .as_ref()
-                            .filter(|info| info.segments_total > 0)
-                            .map(|info| {
-                                (info.segments_done as f64 / info.segments_total as f64 * 100.0)
-                                    .min(100.0)
-                            });
-                        by_bytes.or(by_segments).unwrap_or(0.0)
-                    }
+                    _ => info
+                        .as_ref()
+                        .filter(|info| info.segments_total > 0)
+                        .map(|info| {
+                            (info.segments_done as f64 / info.segments_total as f64 * 100.0)
+                                .min(100.0)
+                        })
+                        .unwrap_or(0.0),
                 };
                 let width = format!("width: {percent:.0}%");
                 let bar_class = match &job.state {
@@ -278,7 +291,7 @@ fn App() -> impl IntoView {
                     JobState::Downloading
                         if info
                             .as_ref()
-                            .is_none_or(|i| i.total.is_none() && i.segments_total == 0) =>
+                            .is_none_or(|info| info.segments_total == 0) =>
                     {
                         "progress-bar indeterminate"
                     }
@@ -341,6 +354,24 @@ fn App() -> impl IntoView {
                 <h1>"YummyAnime Downloader"</h1>
                 <p class="subtitle">"Kodik • чистый Rust • без ffmpeg"</p>
             </header>
+
+            <section class="settings-section">
+                <div class="settings-row">
+                    <label>"Папка загрузок:"</label>
+                    <input
+                        type="text"
+                        placeholder="D:\\Anime"
+                        prop:value=move || download_dir.get()
+                        on:input=move |event| download_dir.set(event_target_value(&event))
+                    />
+                    <button on:click=save_settings>"Сохранить"</button>
+                </div>
+                <div
+                    class=move || if settings_error.get() { "status error" } else { "status" }
+                >
+                    {move || settings_status.get()}
+                </div>
+            </section>
 
             <section class="search-section">
                 <div class="input-group">
@@ -483,11 +514,11 @@ fn mb(bytes: u64) -> String {
 
 fn format_views(views: u64) -> String {
     if views >= 1_000_000 {
-        format!("{:.1}M просмотров", views as f64 / 1_000_000.0)
+        format!("{:.1}M", views as f64 / 1_000_000.0)
     } else if views >= 1_000 {
-        format!("{:.1}K просмотров", views as f64 / 1_000.0)
+        format!("{:.1}K", views as f64 / 1_000.0)
     } else {
-        format!("{views} просмотров")
+        views.to_string()
     }
 }
 
@@ -498,7 +529,7 @@ async fn fetch_anime(input: &str) -> Result<Anime, String> {
         .await
         .map_err(|error| error.to_string())?;
     if !response.ok() {
-        return Err(format!("HTTP {}", response.status()));
+        return Err(http_error(response).await);
     }
     response
         .json::<Anime>()
@@ -512,12 +543,61 @@ async fn fetch_jobs() -> Result<Vec<Job>, String> {
         .await
         .map_err(|error| error.to_string())?;
     if !response.ok() {
-        return Err(format!("HTTP {}", response.status()));
+        return Err(http_error(response).await);
     }
     response
         .json::<Vec<Job>>()
         .await
         .map_err(|error| error.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct SettingsResponse {
+    download_dir: String,
+}
+
+async fn fetch_settings() -> Result<String, String> {
+    let response = Request::get("/api/settings")
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.ok() {
+        return Err(http_error(response).await);
+    }
+    response
+        .json::<SettingsResponse>()
+        .await
+        .map(|settings| settings.download_dir)
+        .map_err(|error| error.to_string())
+}
+
+async fn update_settings(dir: &str) -> Result<String, String> {
+    let payload = serde_json::json!({ "download_dir": dir });
+    let request = Request::post("/api/settings")
+        .json(&payload)
+        .map_err(|error| error.to_string())?;
+    let response = request.send().await.map_err(|error| error.to_string())?;
+    if !response.ok() {
+        return Err(http_error(response).await);
+    }
+    response
+        .json::<SettingsResponse>()
+        .await
+        .map(|settings| settings.download_dir)
+        .map_err(|error| error.to_string())
+}
+
+async fn http_error(response: gloo_net::http::Response) -> String {
+    let status = response.status();
+    if let Ok(value) = response.json::<serde_json::Value>().await
+        && let Some(message) = value
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(|message| message.as_str())
+    {
+        return message.to_owned();
+    }
+    format!("HTTP {status}")
 }
 
 async fn websocket_loop(
@@ -564,7 +644,6 @@ async fn websocket_loop(
                     JobUpdate::Progress {
                         id,
                         done,
-                        total,
                         speed_bps,
                         segments_done,
                         segments_total,
@@ -574,7 +653,6 @@ async fn websocket_loop(
                                 id,
                                 ProgressInfo {
                                     done,
-                                    total,
                                     speed_bps,
                                     segments_done,
                                     segments_total,

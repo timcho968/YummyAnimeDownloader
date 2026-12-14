@@ -7,7 +7,7 @@ use yummy_core::{
 pub mod manager;
 pub mod worker;
 
-pub use manager::{spawn, ManagerOptions};
+pub use manager::spawn;
 
 /// Every mutation of a job goes through this channel, so there is exactly one
 /// owner of the job table.
@@ -31,7 +31,6 @@ pub enum Command {
     Progress {
         id: JobId,
         done: u64,
-        total: Option<u64>,
         speed_bps: u64,
         segments_done: u32,
         segments_total: u32,

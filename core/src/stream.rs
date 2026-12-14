@@ -3,15 +3,9 @@ use url::Url;
 
 use crate::ids::Quality;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamKind {
-    Hls,
-}
-
 #[derive(Debug, Clone)]
 pub struct Stream {
     pub quality: Quality,
-    pub kind: StreamKind,
     pub url: Url,
     pub headers: Vec<(String, String)>,
 }
@@ -30,10 +24,6 @@ impl StreamSet {
         Ok(Self(streams))
     }
 
-    pub fn best(&self) -> &Stream {
-        &self.0[0]
-    }
-
     pub fn lowest(&self) -> &Stream {
         &self.0[self.0.len() - 1]
     }
@@ -44,10 +34,6 @@ impl StreamSet {
 
     pub fn iter(&self) -> impl Iterator<Item = &Stream> {
         self.0.iter()
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
     }
 
     /// Exact quality, otherwise the best one below it, otherwise the lowest available.
@@ -78,7 +64,6 @@ mod tests {
     fn stream(height: u16) -> Stream {
         Stream {
             quality: Quality::new(height).unwrap(),
-            kind: StreamKind::Hls,
             url: Url::parse(&format!("https://example.test/{height}.m3u8")).unwrap(),
             headers: Vec::new(),
         }
