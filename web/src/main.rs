@@ -387,7 +387,7 @@ fn App() -> impl IntoView {
         <div class="container">
             <header>
                 <h1>"YummyAnime Downloader"</h1>
-                <p class="subtitle">"Kodik • чистый Rust • без ffmpeg"</p>
+                <p class="subtitle">"юзайте с впн"</p>
             </header>
 
             <section class="settings-section">
