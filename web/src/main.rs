@@ -52,7 +52,8 @@ fn App() -> impl IntoView {
         if let Ok(dir) = fetch_settings().await {
             download_dir.set(dir);
         }
-        if let Ok(list) = fetch_jobs().await {
+        if let Ok(mut list) = fetch_jobs().await {
+            sort_jobs(&mut list);
             jobs.set(list);
         }
         websocket_loop(jobs, progress).await;
@@ -475,7 +476,6 @@ fn App() -> impl IntoView {
                                         }
                                     }
                                 >
-                                    <option value="1080">"1080p"</option>
                                     <option value="720">"720p"</option>
                                     <option value="480">"480p"</option>
                                     <option value="360">"360p"</option>
@@ -526,6 +526,21 @@ fn App() -> impl IntoView {
             </section>
         </div>
     }
+}
+
+/// Active jobs first (in creation order), then finished history (newest first).
+fn sort_jobs(list: &mut Vec<Job>) {
+    list.sort_by(|a, b| {
+        let a_finished = a.state.is_terminal();
+        let b_finished = b.state.is_terminal();
+        a_finished.cmp(&b_finished).then_with(|| {
+            if a_finished {
+                b.id.0.cmp(&a.id.0)
+            } else {
+                a.id.0.cmp(&b.id.0)
+            }
+        })
+    });
 }
 
 fn state_text(state: &JobState) -> (String, &'static str) {
@@ -712,7 +727,7 @@ async fn websocket_loop(
                         jobs: mut list,
                         progress: snapshot_progress,
                     } => {
-                        list.sort_by_key(|job| job.id.0);
+                        sort_jobs(&mut list);
                         let mut map = HashMap::new();
                         for info in snapshot_progress {
                             map.insert(
@@ -734,7 +749,7 @@ async fn websocket_loop(
                                 Some(existing) => *existing = job.clone(),
                                 None => list.push(job.clone()),
                             }
-                            list.sort_by_key(|job| job.id.0);
+                            sort_jobs(list);
                         });
                     }
                     JobUpdate::Progress {

@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -43,6 +43,10 @@ pub fn router(state: AppState) -> Router {
 /// DNS-rebinding pages from reaching the local API.
 async fn local_host(request: Request, next: Next) -> Response {
     if !is_local_host(request.headers()) {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    // A cross-site form can POST without a body; the browser sends Origin.
+    if request.method() == Method::POST && !same_origin(request.headers()) {
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
     }
     next.run(request).await

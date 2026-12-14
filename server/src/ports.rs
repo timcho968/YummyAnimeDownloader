@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use url::Url;
 use yummy_core::{
-    Anime, Bytes, ErrorCode, JobId, SegmentCursor, Slug, Stream, StreamSet, WaitReason,
+    Anime, Bytes, ErrorCode, SegmentCursor, Slug, Stream, StreamSet, WaitReason,
 };
 
 #[async_trait]
@@ -58,7 +58,6 @@ pub trait MediaPort: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct MuxRequest {
-    pub job_id: JobId,
     pub segments_dir: PathBuf,
     pub output: PathBuf,
     pub total_segments: Option<u32>,

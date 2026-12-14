@@ -9,8 +9,15 @@ use crate::jobs::worker;
 use crate::settings;
 
 const STORE_FILE: &str = "jobs.json";
+const STORE_VERSION: u32 = 1;
 /// Keep the UI responsive: the job list is re-rendered on every progress tick.
 const MAX_TERMINAL_JOBS: usize = 100;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoreFile {
+    version: u32,
+    jobs: Vec<StoredJob>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredJob {
@@ -34,9 +41,16 @@ fn load_from(path: &Path) -> Vec<Job> {
         return Vec::new();
     };
     let text = text.trim_start_matches('\u{feff}');
-    let Ok(stored) = serde_json::from_str::<Vec<StoredJob>>(text) else {
-        tracing::warn!("{} is unreadable, starting with no jobs", path.display());
-        return Vec::new();
+    let stored = match serde_json::from_str::<StoreFile>(text) {
+        Ok(file) => file.jobs,
+        // Stores written before the version field was a bare array.
+        Err(_) => match serde_json::from_str::<Vec<StoredJob>>(text) {
+            Ok(jobs) => jobs,
+            Err(_) => {
+                tracing::warn!("{} is unreadable, starting with no jobs", path.display());
+                return Vec::new();
+            }
+        },
     };
 
     let jobs: Vec<Job> = stored
@@ -98,7 +112,11 @@ pub(crate) fn save_to<'a>(
             resume: job.resume.clone(),
         })
         .collect();
-    let json = serde_json::to_string_pretty(&stored).map_err(|error| error.to_string())?;
+    let file = StoreFile {
+        version: STORE_VERSION,
+        jobs: stored,
+    };
+    let json = serde_json::to_string_pretty(&file).map_err(|error| error.to_string())?;
     let temp = path.with_extension("json.tmp");
     fs::write(&temp, json).map_err(|error| error.to_string())?;
     fs::rename(&temp, path).map_err(|error| error.to_string())
@@ -177,6 +195,8 @@ mod tests {
 
         let path = dir.path().join("jobs.json");
         save_to(&path, std::iter::once(&job)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"version\": 1"));
         let loaded = load_from(&path);
 
         assert_eq!(loaded.len(), 1);
@@ -186,6 +206,21 @@ mod tests {
         let resume = loaded[0].resume.as_ref().unwrap();
         assert_eq!(resume.done_count(), 2);
         assert_eq!(resume.total(), 4);
+    }
+
+    #[test]
+    fn loads_a_legacy_bare_array() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job::new(JobId(1), spec(dir.path()));
+        let stored = vec![StoredJob {
+            job,
+            download_dir: dir.path().to_path_buf(),
+            resume: None,
+        }];
+        let path = dir.path().join("jobs.json");
+        std::fs::write(&path, serde_json::to_string(&stored).unwrap()).unwrap();
+
+        assert_eq!(load_from(&path).len(), 1);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use transmux::mux_stage::{MuxInput, MuxOutput};
 use transmux::plan_pass::PlanPass;
 use transmux::progressive::ProgressiveMuxStage;
 use transmux::{DemuxEvent, StreamingTsDemux, TrackSpec, TsDemuxLimits};
-use yummy_core::{Bytes, JobId};
+use yummy_core::Bytes;
 
 use crate::ports::{MediaPort, MuxError, MuxRequest};
 
@@ -80,7 +80,9 @@ fn mux_blocking(request: &MuxRequest) -> Result<Bytes, MuxError> {
     if let Some(parent) = request.output.parent() {
         std::fs::create_dir_all(parent).map_err(io_error)?;
     }
-    let temp = temp_path(&request.output, request.job_id);
+    // Temp lives with the segments, so it is removed with the job's parts and
+    // can never be left behind in the downloads folder.
+    let temp = request.segments_dir.join("output.mp4.part");
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -136,12 +138,6 @@ fn mux_blocking(request: &MuxRequest) -> Result<Bytes, MuxError> {
     std::fs::rename(&temp, &request.output).map_err(io_error)?;
 
     Ok(Bytes(end))
-}
-
-/// Temp name is per job: two jobs may resolve to the same output path (same
-/// title/dubbing/episode), and they must never write the same temp file.
-fn temp_path(output: &Path, id: JobId) -> PathBuf {
-    output.with_extension(format!("{id}.mp4.part"))
 }
 
 fn discover_tracks(dir: &Path, total_segments: Option<u32>) -> Result<Vec<TrackSpec>, MuxError> {
@@ -277,18 +273,28 @@ mod tests {
 
     #[test]
     fn remuxes_real_kodik_segments() {
-        let segments_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ts");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ts");
         let temp = tempfile::tempdir().unwrap();
+        for index in 0..3 {
+            std::fs::copy(
+                source.join(format!("seg-{index:05}.ts")),
+                temp.path().join(format!("seg-{index:05}.ts")),
+            )
+            .unwrap();
+        }
         let output = temp.path().join("episode.mp4");
 
         let bytes = mux_blocking(&MuxRequest {
-            job_id: JobId(1),
-            segments_dir,
+            segments_dir: temp.path().to_path_buf(),
             output: output.clone(),
             total_segments: Some(3),
         })
         .expect("mux must succeed");
         assert!(bytes.get() > 100_000);
+        assert!(
+            !temp.path().join("output.mp4.part").exists(),
+            "the temp file must be renamed into the output"
+        );
 
         let size = std::fs::metadata(&output).unwrap().len();
         let mut file = File::open(&output).unwrap();
@@ -303,16 +309,6 @@ mod tests {
         assert_eq!(video.sample_count(), 432);
         let duration = video.duration().as_secs_f64();
         assert!((duration - 18.0).abs() < 1.0, "duration was {duration}");
-    }
-
-    #[test]
-    fn temp_files_are_unique_per_job() {
-        let output = Path::new("/tmp/episode.mp4");
-        let first = temp_path(output, JobId(1));
-        let second = temp_path(output, JobId(2));
-        assert_ne!(first, second);
-        assert_eq!(first, Path::new("/tmp/episode.1.mp4.part"));
-        assert_eq!(second, Path::new("/tmp/episode.2.mp4.part"));
     }
 
     #[test]
@@ -334,7 +330,6 @@ mod tests {
 
         let output = temp.path().join("episode.mp4");
         let bytes = mux_blocking(&MuxRequest {
-            job_id: JobId(1),
             segments_dir: temp.path().to_path_buf(),
             output: output.clone(),
             total_segments: Some(3),
@@ -357,7 +352,6 @@ mod tests {
         }
 
         let result = mux_blocking(&MuxRequest {
-            job_id: JobId(1),
             segments_dir: temp.path().to_path_buf(),
             output: temp.path().join("episode.mp4"),
             total_segments: Some(3),

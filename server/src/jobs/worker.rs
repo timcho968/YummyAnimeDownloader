@@ -198,7 +198,6 @@ async fn mux(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
     let output_rel = output_path(&job.spec, job.id);
     let segments_dir = parts_dir(&job.spec.download_dir, job.id);
     let request = MuxRequest {
-        job_id: job.id,
         segments_dir: segments_dir.clone(),
         output: job.spec.download_dir.join(output_rel.as_path()),
         total_segments: job.resume.as_ref().map(|cursor| cursor.total()),
@@ -206,7 +205,8 @@ async fn mux(job: Job, adapters: Arc<Adapters>, tx: mpsc::Sender<Command>) {
 
     match adapters.muxer.mux(request).await {
         Ok(bytes) => {
-            let _ = tokio::fs::remove_dir_all(&segments_dir).await;
+            // The manager persists Completed and only then removes the
+            // segments; a crash during cleanup must not turn into a re-download.
             emit(
                 &tx,
                 job.id,

@@ -322,6 +322,8 @@ impl Manager {
                 if resume.is_some() {
                     job.resume = resume;
                 }
+                let completed_parts = matches!(&job.state, JobState::Completed { .. })
+                    .then(|| worker::parts_dir(&job.spec.download_dir, id));
                 let wait_reason = match &job.state {
                     JobState::Waiting { reason, .. } => Some(*reason),
                     _ => None,
@@ -332,6 +334,13 @@ impl Manager {
                     self.schedule(id, reason);
                 }
                 self.persist();
+                if let Some(parts) = completed_parts {
+                    // Completed is persisted already; a crash during cleanup is
+                    // handled by the startup cleaner.
+                    tokio::spawn(async move {
+                        let _ = tokio::fs::remove_dir_all(parts).await;
+                    });
+                }
             }
             Err(error) => {
                 let stage = stage_of(&previous);
@@ -698,6 +707,33 @@ mod tests {
             manager.jobs.get(&JobId(2)).unwrap().state,
             JobState::Queued
         ));
+    }
+
+    #[tokio::test]
+    async fn completing_a_job_removes_its_parts() {
+        let mut manager = manager();
+        let dir = tempfile::tempdir().unwrap();
+        let parts = worker::parts_dir(dir.path(), JobId(1));
+        std::fs::create_dir_all(&parts).unwrap();
+
+        let mut job = Job::new(JobId(1), spec());
+        job.spec.download_dir = dir.path().to_path_buf();
+        job.state = JobState::Muxing;
+        manager.jobs.insert(job.id, job);
+
+        manager.apply_event(
+            JobId(1),
+            JobEvent::MuxFinished {
+                output: "x/EP01.mp4".to_owned(),
+                bytes: Bytes(1),
+            },
+            None,
+            None,
+        );
+        // Cleanup is spawned after Completed is persisted.
+        sleep(Duration::from_millis(100)).await;
+
+        assert!(!parts.exists());
     }
 
     #[tokio::test]
