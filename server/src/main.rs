@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use tokio::sync::broadcast;
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::prelude::*;
 
@@ -138,19 +137,19 @@ fn init_tracing() {
         .init();
 }
 
-/// File logging is best-effort: a read-only install directory must not stop
-/// the app. Try the exe directory, then the temp directory, then stderr.
+/// One `logs/app.log` next to the executable, truncated on every launch. A
+/// read-only install directory must not stop the app: fall back to stderr.
 fn log_writer() -> (BoxMakeWriter, Option<WorkerGuard>) {
-    for directory in [
-        settings::exe_dir().join("logs"),
-        std::env::temp_dir().join("yummy-logs"),
-    ] {
-        if let Ok(appender) = RollingFileAppender::builder()
-            .rotation(Rotation::DAILY)
-            .filename_prefix("app.log")
-            .build(&directory)
+    let directory = settings::exe_dir().join("logs");
+    if std::fs::create_dir_all(&directory).is_ok() {
+        let path = directory.join("app.log");
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&path)
         {
-            let (writer, guard) = tracing_appender::non_blocking(appender);
+            let (writer, guard) = tracing_appender::non_blocking(file);
             return (BoxMakeWriter::new(writer), Some(guard));
         }
     }
