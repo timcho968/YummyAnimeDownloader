@@ -1,5 +1,5 @@
 # YummyAnime Downloader
-
+дайте мне свет пж
 Скачивание аниме с YummyAnime через плеер Kodik: ссылки, HLS-сегменты и сборка MP4 — целиком на Rust, без Python, Playwright и ffmpeg.
 
 ## Скачать
